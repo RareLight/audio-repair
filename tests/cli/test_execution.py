@@ -430,6 +430,20 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(first.read_bytes(), b"first")
         self.assertEqual(second.read_bytes(), b"second")
 
+    def test_default_output_is_renumbered_when_claimed_during_processing(self):
+        path = self.source()
+        plan = build_plan(probe(path))
+
+        def repair(source, destination, device):
+            plan.output.write_bytes(b"another job's output")
+            (self.root / "input.repaired-2.flac").mkdir()
+            return identity(source, destination, device)
+
+        result = execution.execute(plan, backend=repair)
+        self.assertEqual(plan.output.read_bytes(), b"another job's output")
+        self.assertEqual(result.output.name, "input.repaired-3.flac")
+        self.assertEqual(sf.info(result.output).frames, 2 * SAMPLE_RATE)
+
 
 class CheckpointTests(unittest.TestCase):
     def test_checksum_failure_before_upstream_inference(self):

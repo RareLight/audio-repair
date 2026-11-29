@@ -3,7 +3,12 @@
 Audio Repair is a terminal tool for restoring the audio in local recordings
 with [Apollo](https://github.com/JusperLee/Apollo). It can repair audio files
 to FLAC, replace a video's audio track in an MKV, and process a queue one
-file at a time. Start with the [CLI guide](docs/AUDIO_REPAIR.md#install-on-apple-silicon).
+file at a time. [Auto EQ](docs/AUDIO_REPAIR.md#auto-eq-for-audience-recordings)
+can also tailor the tonal balance of audience recordings. Start with the
+[CLI guide](docs/AUDIO_REPAIR.md#install-on-apple-silicon).
+
+Use [stereo balance](docs/AUDIO_REPAIR.md#correct-stereo-balance) to reduce
+sustained left/right shifts in audience recordings.
 
 ```sh
 audio-repair recording.mp4 --sample-video --start 00:02:15

@@ -320,7 +320,8 @@ class CliTests(unittest.TestCase):
             nested = root / "nested"
             nested.mkdir()
             for path in (root / "a.wav", root / "b.recording", root / "old.repaired.wav",
-                         nested / "hidden.wav"):
+                         root / "old.eq.flac", root / "old.EQ-2.FLAC", root / "old.repaired.eq-10.flac",
+                         root / "old.repaired-3.flac", root / "old.eq.balance-2.flac", nested / "hidden.wav"):
                 write_test_wav(path)
             (root / "notes.txt").write_text("standalone notes", encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()) as output, \
@@ -331,6 +332,21 @@ class CliTests(unittest.TestCase):
             self.assertEqual(destinations, [str(root.resolve() / f"{stem}.repaired.flac")
                                             for stem in ("a", "b")])
             self.assertIn("2 planned, 0 failed.", error.getvalue())
+
+    def test_dry_run_numbers_outputs_when_existing_or_queued_names_collide(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            first, second = root / "concert.wav", root / "concert.recording"
+            for source in (first, second):
+                write_test_wav(source)
+            occupied = root / "concert.repaired.eq.flac"
+            occupied.symlink_to(root / "missing.flac")
+            with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main([str(first), str(second), "--auto-eq", "--dry-run"]), 0)
+            destinations = [line.removeprefix("Destination: ") for line in output.getvalue().splitlines()
+                            if line.startswith("Destination: ")]
+            self.assertEqual(destinations, [str(root / f"concert.repaired.eq-{number}.flac") for number in (2, 3)])
+            self.assertEqual(set(root.iterdir()), {first, second, occupied})
 
     def test_quoted_wildcard_and_explicit_file_run_serially_after_failure(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -393,7 +409,7 @@ class CliTests(unittest.TestCase):
         fake_media = mock.Mock()
         fake_media.streams = []
         fake_media.chapters = ()
-        fake_plan = mock.Mock(omitted_streams=(), media=fake_media)
+        fake_plan = mock.Mock(omitted_streams=(), media=fake_media, auto_eq=False, balance=False, sample_rate=44100)
         with mock.patch.object(cli, "require_tools"), mock.patch.object(cli, "probe", return_value=fake_media), \
              mock.patch.object(cli, "build_plan", return_value=fake_plan), \
              mock.patch("audio_repair.execution.execute", side_effect=RepairError("execution failed")), \
@@ -404,7 +420,7 @@ class CliTests(unittest.TestCase):
 
     def test_execution_reports_selected_stream_and_sample_range(self):
         fake_media = mock.Mock(streams=[], chapters=())
-        fake_plan = mock.Mock(omitted_streams=(), media=fake_media)
+        fake_plan = mock.Mock(omitted_streams=(), media=fake_media, auto_eq=False, balance=False, sample_rate=44100)
         fake_plan.primary.index = 2
         fake_plan.primary.codec = "aac"
         fake_plan.video = False

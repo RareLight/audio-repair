@@ -1,7 +1,9 @@
 import os
 import re
-from dataclasses import dataclass
+from collections.abc import Collection
+from dataclasses import dataclass, replace
 from fractions import Fraction
+from itertools import count
 from math import ceil
 from pathlib import Path
 
@@ -15,12 +17,28 @@ CONTEXT_SECONDS = 1
 CHUNK_BATCH_SIZE = 1
 FLAC_PICTURE_BLOCK_LIMIT = 2**24
 MAX_ATTENUATION_DB = 6
+REPAIR_SUFFIX = ".repaired"
+EQ_SUFFIX = ".eq"
+BALANCE_SUFFIX = ".balance"
 
 
 @dataclass(frozen=True)
 class SampleRequest:
     start: Fraction | None
     duration: Fraction
+
+
+@dataclass(frozen=True)
+class DefaultOutput:
+    stem: Path
+    extension: str
+
+    def available(self, reserved: Collection[Path] = ()) -> Path:
+        for number in count(1):
+            counter = f"-{number}" if number > 1 else ""
+            path = self.stem.with_name(f"{self.stem.name}{counter}{self.extension}")
+            if path not in reserved and not os.path.lexists(path):
+                return path
 
 
 @dataclass(frozen=True)
@@ -38,6 +56,33 @@ class Plan:
     sample_from_first_audio: bool = False
     artwork: tuple[Stream, ...] = ()
     sample_picture: Stream | None = None
+    auto_eq: bool = False
+    auto_eq_only: bool = False
+    default_output: DefaultOutput | None = None
+    balance: bool = False
+    balance_reference: SampleRequest | None = None
+
+    @property
+    def sample_rate(self) -> int:
+        return (self.primary.sample_rate or SAMPLE_RATE) if self.auto_eq_only else SAMPLE_RATE
+
+    def estimate_ram(self, pcm_bytes: int) -> int:
+        if self.auto_eq_only:
+            # Allow for a two-second analysis block, FFT work arrays, and tool overhead.
+            window_bytes = min(pcm_bytes, 2 * self.sample_rate * self.primary.channels * 4)
+            return 256 * 2**20 + 6 * window_bytes
+        return 5 * pcm_bytes + 8 * 2**30
+
+    @property
+    def balance_scratch_copies(self) -> int:
+        return int(self.balance and self.primary.channels == 2)
+
+    @property
+    def balance_reference_bytes(self) -> int:
+        if self.balance_reference is None:
+            return 0
+        seconds = self.balance_reference.duration + 2 * CONTEXT_SECONDS
+        return ceil(seconds * self.sample_rate) * self.primary.channels * 4
 
     @property
     def omitted_streams(self) -> tuple[Stream, ...]:
@@ -64,8 +109,20 @@ def build_plan(
     sample: SampleRequest | None = None, sample_video: bool = False,
     audio_stream_index: int | None = None,
     device: str = "auto", allow_attenuation: bool | None = None,
+    auto_eq: bool = False, auto_eq_only: bool = False,
+    balance: bool = False, balance_reference: SampleRequest | None = None,
+    reserved_outputs: Collection[Path] = (),
 ) -> Plan:
     primary = select_audio(media, audio_stream_index)
+    if balance_reference is not None:
+        if not balance or primary.channels != 2:
+            raise RepairError("A balance reference requires --balance and stereo input")
+        if (balance_reference.start is None or balance_reference.start < 0
+                or not 3 <= balance_reference.duration <= 120):
+            raise RepairError("A balance reference requires a start time and a duration of 3–120 seconds")
+    if auto_eq_only and primary.sample_rate is None:
+        raise RepairError("Auto EQ only requires a known input sample rate")
+    auto_eq = auto_eq or auto_eq_only
     sample_from_first_audio = sample is not None and sample.start is None
     picture = next(
         (stream for stream in sorted(media.streams, key=lambda item: item.index)
@@ -85,32 +142,39 @@ def build_plan(
         start = sample.start if sample.start is not None else max(Fraction(0), first_audio - media.start)
         sample = SampleRequest(start=start, duration=sample.duration)
 
-    if output is None:
-        if sample is not None:
-            name = (f"{media.path.stem}.sample-{round(sample.start * 1000)}-"
-                    f"{round(sample.duration * 1000)}.repaired.{'mkv' if sample_video else 'flac'}")
-        else:
-            name = f"{media.path.stem}.repaired.{'mkv' if video else 'flac'}"
-        output = media.path.parent / name
-    else:
-        output = output.expanduser()
-    output = output.absolute()
+    if output is not None:
+        output = output.expanduser().absolute()
+    output_parent = media.path.parent if output is None else output.parent
     try:
-        parent = output.parent.resolve(strict=True)
+        parent = output_parent.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
-        raise RepairError(f"Output parent directory does not exist or is inaccessible: {output.parent}") from exc
+        raise RepairError(f"Output parent directory does not exist or is inaccessible: {output_parent}") from exc
     if not parent.is_dir():
         raise RepairError(f"Output parent is not a directory: {parent}")
-    output = parent / output.name
-    try:
-        if output.resolve() == media.path.resolve():
-            raise RepairError("Output must not be the input file")
-        if os.path.lexists(output):
-            if output.exists() and os.path.samefile(output, media.path):
-                raise RepairError("Output must not reference the input file")
-            raise RepairError(f"Output already exists: {output}")
-    except (OSError, RuntimeError) as exc:
-        raise RepairError(f"Cannot check output {output}: {exc}") from exc
+    default_output = None
+    if output is None:
+        stem = media.path.stem
+        if sample is not None:
+            stem += f".sample-{round(sample.start * 1000)}-{round(sample.duration * 1000)}"
+        processing = "" if auto_eq_only else REPAIR_SUFFIX
+        if auto_eq:
+            processing += EQ_SUFFIX
+        if balance:
+            processing += BALANCE_SUFFIX
+        extension = ".mkv" if video else ".flac"
+        default_output = DefaultOutput(parent / (stem + processing), extension)
+        output = default_output.available(reserved_outputs)
+    else:
+        output = parent / output.name
+        try:
+            if output.resolve() == media.path.resolve():
+                raise RepairError("Output must not be the input file")
+            if os.path.lexists(output):
+                if output.exists() and os.path.samefile(output, media.path):
+                    raise RepairError("Output must not reference the input file")
+                raise RepairError(f"Output already exists: {output}")
+        except (OSError, RuntimeError) as exc:
+            raise RepairError(f"Cannot check output {output}: {exc}") from exc
     suffix = output.suffix.lower()
     if sample_video and suffix != ".mkv":
         raise RepairError("--sample-video output must use .mkv; use --sample for .flac or .wav")
@@ -132,24 +196,27 @@ def build_plan(
                         and stream.codec in {"mjpeg", "png"})
     duration = (sample.duration + 2 * CONTEXT_SECONDS
                 if sample is not None else primary.duration or media.duration)
-    ram_bytes = scratch_bytes = None
+    plan = Plan(
+        media=media, primary=primary, output=output, video=video, sample=sample,
+        device=device, allow_attenuation=allow_attenuation, duration=duration,
+        ram_bytes=None, scratch_bytes=None,
+        sample_from_first_audio=sample_from_first_audio, artwork=artwork,
+        sample_picture=picture if sample_video else None, auto_eq=auto_eq, auto_eq_only=auto_eq_only,
+        default_output=default_output,
+        balance=balance, balance_reference=balance_reference,
+    )
     if duration is not None:
-        pcm_bytes = ceil(duration * SAMPLE_RATE) * primary.channels * 4
-        ram_bytes = 5 * pcm_bytes + 8 * 2**30
+        pcm_bytes = ceil(duration * plan.sample_rate) * primary.channels * 4
         copies = 5 if sample_video else 4 if video or sample is not None else 3
+        copies += int(auto_eq) + int(auto_eq and not auto_eq_only) + plan.balance_scratch_copies
         video_bytes = media.size if video else 0
         if sample_video:
             share = min(1, 2 * duration / media.duration) if media.duration else 1
             video_bytes = 2 * ceil(media.size * share)
         scratch_bytes = (copies * pcm_bytes + video_bytes + 64 * 2**20
-                         + len(artwork) * FLAC_PICTURE_BLOCK_LIMIT)
-    return Plan(
-        media=media, primary=primary, output=output, video=video, sample=sample,
-        device=device, allow_attenuation=allow_attenuation, duration=duration,
-        ram_bytes=ram_bytes, scratch_bytes=scratch_bytes,
-        sample_from_first_audio=sample_from_first_audio, artwork=artwork,
-        sample_picture=picture if sample_video else None,
-    )
+                         + len(artwork) * FLAC_PICTURE_BLOCK_LIMIT + plan.balance_reference_bytes)
+        return replace(plan, ram_bytes=plan.estimate_ram(pcm_bytes), scratch_bytes=scratch_bytes)
+    return plan
 
 
 def format_plan(plan: Plan, *, verbose: bool = True) -> str:
@@ -188,6 +255,18 @@ def format_plan(plan: Plan, *, verbose: bool = True) -> str:
         profile = "32-bit float WAV" if plan.output.suffix.lower() == ".wav" else "24-bit FLAC"
         lines.append(f"Output profile: {profile}")
     lines.append(f"Destination: {plan.output}")
+    if plan.auto_eq:
+        mode = "Auto EQ only (Apollo skipped)" if plan.auto_eq_only else "Apollo followed by Auto EQ"
+        lines.append(f"Processing: {mode}")
+        lines.append("Analysis selects tonal EQ bands and detects sibilance.")
+    if plan.balance:
+        if plan.primary.channels == 1:
+            lines.append("Stereo balance: skipped for mono audio")
+        elif plan.balance_reference is not None:
+            reference = plan.balance_reference
+            lines.append(f"Stereo balance: reference {reference.start}–{reference.start + reference.duration} s")
+        else:
+            lines.append("Stereo balance: analyze shifts relative to a stable passage")
     if plan.sample is not None:
         lines.append(f"Sample request: start {plan.sample.start} s, "
                      f"duration {plan.sample.duration} s on source playback timeline")
@@ -196,21 +275,23 @@ def format_plan(plan: Plan, *, verbose: bool = True) -> str:
         policy = f"up to {MAX_ATTENUATION_DB} dB" if plan.allow_attenuation else "off"
         lines.append(f"Automatic attenuation: {policy}")
     if verbose:
-        if primary.sample_rate == SAMPLE_RATE:
-            lines.append(f"Sample rate: {SAMPLE_RATE} Hz (no conversion expected)")
+        if primary.sample_rate == plan.sample_rate:
+            lines.append(f"Sample rate: {plan.sample_rate} Hz (no conversion expected)")
         else:
             source = f"{primary.sample_rate} Hz" if primary.sample_rate else "unknown"
-            lines.append(f"Sample rate: {source} to {SAMPLE_RATE} Hz (conversion may be required)")
-        lines.append(f"Requested device: {plan.device} (actual device determined at runtime)")
-        lines.append(f"Chunking: {CHUNK_SECONDS} s, overlap {OVERLAP_SECONDS} s, "
-                     f"context {CONTEXT_SECONDS} s per side, batch {CHUNK_BATCH_SIZE}")
+            lines.append(f"Sample rate: {source} to {plan.sample_rate} Hz (conversion may be required)")
+        if not plan.auto_eq_only:
+            lines.append(f"Requested device: {plan.device} (actual device determined at runtime)")
+            lines.append(f"Chunking: {CHUNK_SECONDS} s, overlap {OVERLAP_SECONDS} s, "
+                         f"context {CONTEXT_SECONDS} s per side, batch {CHUNK_BATCH_SIZE}")
         if plan.ram_bytes is None:
             lines.append("Estimated RAM and scratch: unknown (duration unavailable)")
         else:
             lines.append(f"Estimated RAM: {plan.ram_bytes} bytes; scratch: {plan.scratch_bytes} bytes "
                          "(provisional, not a resource guarantee)")
+        device_check = "" if plan.auto_eq_only else "device availability, "
         lines.append("Deferred checks: decoded timeline and sample range, stream copy compatibility, "
-                     "device availability, resource limits, and output validation.")
+                     f"{device_check}resource limits, and output validation.")
     if plan.duration is None:
         lines.append("Known blocker: input duration is unknown; use --sample for a bounded repair.")
     return "\n".join(lines)

@@ -5,7 +5,7 @@ from math import floor
 from pathlib import Path
 
 from .media import Media, RepairError, Stream, probe, run_tool
-from .planner import SAMPLE_RATE, Plan
+from .planner import Plan
 from .timeline import (
     AudioSpan, _integer, _packet_duration, _records, _time_base, audio_span, first_packet_pts,
     require_aligned_audio_starts, verify_copy_timing,
@@ -116,13 +116,13 @@ def _verify(plan: Plan, result: Media, source_span: AudioSpan, frames: int) -> N
             if any(any(word in key.lower() for word in ("replaygain", "r128", "peak"))
                    for key in copied.tags):
                 raise RepairError("Repaired audio retained stale loudness or peak metadata")
-            if (copied.codec != "flac" or copied.sample_rate != SAMPLE_RATE
+            if (copied.codec != "flac" or copied.sample_rate != plan.sample_rate
                     or copied.channels != original.channels or copied.bits_per_raw_sample != 24):
                 raise RepairError("Repaired audio is not 24-bit FLAC with the expected shape")
             output_span = audio_span(result, copied)
             if output_span.frames != frames or copied.time_base is None:
                 raise RepairError("Repaired audio frame count or time base changed")
-            tolerance = copied.time_base + Fraction(1, SAMPLE_RATE)
+            tolerance = copied.time_base + Fraction(1, plan.sample_rate)
             if (abs(output_span.start - source_span.start - shift) > tolerance
                     or abs(output_span.end - source_span.end - shift) > tolerance):
                 raise RepairError("Repaired audio changed its start or end timing")
@@ -305,6 +305,6 @@ def remux_video_sample(plan: Plan, clip: Media, audio: Path, staged: Path, frame
     verify_copy_timing(clip, clip.streams[0], result, picture, Fraction(0))
     span = audio_span(result, primary)
     if (span.start != 0 or span.frames != frames or primary.codec != "flac"
-            or primary.sample_rate != SAMPLE_RATE or primary.channels != plan.primary.channels
+            or primary.sample_rate != plan.sample_rate or primary.channels != plan.primary.channels
             or primary.bits_per_raw_sample != 24):
         raise RepairError("Remux changed the repaired audio sample timeline or format")
