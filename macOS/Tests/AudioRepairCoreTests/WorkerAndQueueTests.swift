@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import AudioRepairCore
@@ -279,7 +280,21 @@ struct WorkerAndQueueTests {
         let pid = try #require(Int32(String(contentsOf: pidFile, encoding: .utf8)))
         task.cancel()
         await #expect(throws: CancellationError.self) { try await task.value }
-        #expect(kill(pid, 0) == -1)
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        while descendantIsRunning(pid), clock.now < deadline {
+            try await clock.sleep(for: .milliseconds(20))
+        }
+        #expect(descendantIsRunning(pid) == false)
+    }
+
+    private func descendantIsRunning(_ pid: pid_t) -> Bool {
+        // An exited child can remain visible to kill(pid, 0) until it is reaped.
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let read = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+        if read == size { return info.pbi_status != SZOMB }
+        return kill(pid, 0) == 0 || errno != ESRCH
     }
 
     private func ready() throws -> Recording {
