@@ -3,45 +3,30 @@ import Foundation
 
 public struct WorkerClient: Sendable {
     public let workspace: URL
-    public let python: URL
-    public let nativeExecutable: URL?
-    public var engine: String { nativeExecutable == nil ? "python-v1" : NativeWorker.rendererID }
+    public let nativeExecutable: URL
+    public var engine: String { NativeWorker.rendererID }
 
-    public init(workspace: URL, python: URL? = nil, nativeExecutable: URL? = nil) {
+    public init(workspace: URL, nativeExecutable: URL) {
         self.workspace = workspace
         self.nativeExecutable = nativeExecutable
-        self.python = python ?? workspace.appending(path: ".venv/bin/python")
     }
 
     public var isConfigured: Bool {
-        if let nativeExecutable { return FileManager.default.isExecutableFile(atPath: nativeExecutable.path) }
-        return FileManager.default.isExecutableFile(atPath: python.path) &&
-        FileManager.default.fileExists(atPath: workspace.appending(path: "audio_repair/app_worker.py").path)
+        FileManager.default.isExecutableFile(atPath: nativeExecutable.path)
     }
 
     func workerEnvironment(inheriting parent: [String: String], usesApollo: Bool = false,
                            usesDemucs: Bool = false) -> [String: String] {
         var environment = parent
         environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + (parent["PATH"] ?? "")
-        if nativeExecutable == nil {
-            environment["PYTHONPATH"] = workspace.path
-        } else {
-            environment.removeValue(forKey: "PYTHONPATH")
-            environment.removeValue(forKey: "AUDIO_REPAIR_APOLLO_PYTHON")
-            if usesApollo, environment[ApolloCoreML.environmentKey] == nil {
-                environment[ApolloCoreML.environmentKey] = workspace.appending(path: ApolloCoreML.workspacePath).path
-            }
-            if usesDemucs, environment[DemucsAssets.environmentKey] == nil {
-                environment[DemucsAssets.environmentKey] = workspace.appending(path: DemucsAssets.workspacePath).path
-            }
+        if usesApollo, environment[ApolloCoreML.environmentKey] == nil {
+            environment[ApolloCoreML.environmentKey] = workspace.appending(path: ApolloCoreML.workspacePath).path
         }
-        environment["PYTHONNOUSERSITE"] = "1"
-        environment["PYTHONDONTWRITEBYTECODE"] = "1"
-        environment.removeValue(forKey: "PYTHONHOME")
+        if usesDemucs, environment[DemucsAssets.environmentKey] == nil {
+            environment[DemucsAssets.environmentKey] = workspace.appending(path: DemucsAssets.workspacePath).path
+        }
         environment.removeValue(forKey: "FFREPORT")
-        // Xcode can enable Metal API validation in the app. Keep it out of the
-        // Python worker, where PyTorch 2.11's MPS scalar kernels abort under it.
-        // https://github.com/pytorch/pytorch/issues/181650
+        // Scope Xcode's app Metal debugging to the GUI process.
         environment.removeValue(forKey: "MTL_DEBUG_LAYER")
         environment.removeValue(forKey: "METAL_DEVICE_WRAPPER_TYPE")
         return environment
@@ -186,10 +171,8 @@ private final class WorkerInvocation: @unchecked Sendable {
 
         let environment = client.workerEnvironment(inheriting: ProcessInfo.processInfo.environment,
                                                    usesApollo: recipe?.restore == true, usesDemucs: recipe?.activeStemBalance != nil)
-        let bootstrap = "import runpy,sys; sys.path.pop(0); runpy.run_module('audio_repair.app_worker', run_name='__main__')"
-        let binary = client.nativeExecutable ?? client.python
-        let command = client.nativeExecutable != nil ? [binary.path, request.path]
-            : [binary.path, "-c", bootstrap, request.path]
+        let binary = client.nativeExecutable
+        let command = [binary.path, request.path]
         let argvValues = command.map { strdup($0) }
         let envValues = environment.map { strdup("\($0.key)=\($0.value)") }
         defer { (argvValues + envValues).forEach { free($0) } }

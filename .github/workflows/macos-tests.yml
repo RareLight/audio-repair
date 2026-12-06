@@ -1,0 +1,45 @@
+name: macOS tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  native-tests:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that local files are excluded
+        run: |
+          ignored=$(git ls-files --cached --ignored --exclude-standard)
+          if [ -n "$ignored" ]; then
+            printf 'Tracked files matched by .gitignore:\n%s\n' "$ignored"
+            exit 1
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements/worker-tests.txt
+      - name: Install integration test fixtures and media tools
+        run: |
+          python -m pip install -r requirements/worker-tests.txt
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            brew install ffmpeg
+          fi
+      - name: Run Swift core tests
+        run: swift test --package-path macOS
+      - name: Build app and test bundles
+        run: |
+          xcodebuild -project AudioRepair.xcodeproj -scheme AudioRepair \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath "$RUNNER_TEMP/audio-repair" build-for-testing
+      - name: Run native worker integration tests
+        run: |
+          AUDIO_REPAIR_NATIVE_WORKER="$RUNNER_TEMP/audio-repair/Build/Products/Debug/audio-repair-worker" \
+            python -m unittest discover -s tests -v

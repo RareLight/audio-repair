@@ -63,21 +63,18 @@ struct WorkerAndQueueTests {
         #expect(recording.outputFolder(queueDestination: "/Batch Outputs").path == "/Batch Outputs")
     }
 
-    @Test("The Python worker does not inherit the app's Metal API validation")
+    @Test("The worker uses its own Metal environment and preserves the tool search path")
     func workerEnvironment() {
         let workspace = URL(fileURLWithPath: "/tmp/audio-repair")
-        let client = WorkerClient(workspace: workspace)
+        let client = WorkerClient(workspace: workspace, nativeExecutable: workspace.appending(path: "worker"))
         let parent = [
             "MTL_DEBUG_LAYER": "1",
             "METAL_DEVICE_WRAPPER_TYPE": "1",
-            "HF_HUB_OFFLINE": "1",
             "PATH": "/custom/bin",
         ]
         let worker = client.workerEnvironment(inheriting: parent)
         #expect(worker["MTL_DEBUG_LAYER"] == nil)
         #expect(worker["METAL_DEVICE_WRAPPER_TYPE"] == nil)
-        #expect(worker["HF_HUB_OFFLINE"] == "1")
-        #expect(worker["PYTHONPATH"] == workspace.path)
         #expect(worker["PATH"]?.hasSuffix(":/custom/bin") == true)
     }
 
@@ -85,12 +82,9 @@ struct WorkerAndQueueTests {
     func nativeApolloEnvironment() {
         let workspace = URL(fileURLWithPath: "/tmp/audio-repair")
         let client = WorkerClient(workspace: workspace, nativeExecutable: workspace.appending(path: "worker"))
-        let parent = ["AUDIO_REPAIR_APOLLO_PYTHON": "/unavailable", "PYTHONPATH": "/unavailable"]
-        let restore = client.workerEnvironment(inheriting: parent, usesApollo: true)
-        #expect(restore["AUDIO_REPAIR_APOLLO_PYTHON"] == nil)
-        #expect(restore["PYTHONPATH"] == nil)
+        let restore = client.workerEnvironment(inheriting: [:], usesApollo: true)
         #expect(restore["AUDIO_REPAIR_APOLLO_MODELS"] == workspace.appending(path: "models/apollo-coreml-v1").path)
-        #expect(client.workerEnvironment(inheriting: parent)["AUDIO_REPAIR_APOLLO_MODELS"] == nil)
+        #expect(client.workerEnvironment(inheriting: [:])["AUDIO_REPAIR_APOLLO_MODELS"] == nil)
         let override = client.workerEnvironment(inheriting: ["AUDIO_REPAIR_APOLLO_MODELS": "/other-models"], usesApollo: true)
         #expect(override["AUDIO_REPAIR_APOLLO_MODELS"] == "/other-models")
     }
@@ -260,13 +254,11 @@ struct WorkerAndQueueTests {
         #expect(reopened.runStats?.peakWorkerRSSBytes == (includeStats ? 268_435_456 : nil))
     }
 
-    @Test("Cancellation terminates the worker's owned descendant group", arguments: [false, true])
-    func cancellation(usesNative: Bool) async throws {
+    @Test("Cancellation terminates the worker's owned descendant group")
+    func cancellation() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let module = folder.appending(path: "audio_repair")
-        try FileManager.default.createDirectory(at: module, withIntermediateDirectories: true)
-        try Data().write(to: module.appending(path: "app_worker.py"))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         let shell = folder.appending(path: "test-worker")
         let pidFile = folder.appending(path: "pid")
         try Data("""
@@ -278,7 +270,7 @@ struct WorkerAndQueueTests {
             wait "$child"
             """.utf8).write(to: shell)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: shell.path)
-        let client = WorkerClient(workspace: folder, python: shell, nativeExecutable: usesNative ? shell : nil)
+        let client = WorkerClient(workspace: folder, nativeExecutable: shell)
         let task = Task { try await client.run(WorkerRequest(.inspect)) }
         defer { task.cancel() }
         for _ in 0..<100 where !FileManager.default.fileExists(atPath: pidFile.path) {

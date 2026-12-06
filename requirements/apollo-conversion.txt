@@ -1,0 +1,5 @@
+# One-time conversion of the official Apollo checkpoint to Core ML.
+coremltools==9.0
+torch==2.11.0
+numpy==1.26.4
+huggingface-hub==1.27.0

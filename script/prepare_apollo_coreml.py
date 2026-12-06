@@ -17,7 +17,7 @@ from torch import nn
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from audio_repair.apollo_checkpoint import (  # noqa: E402
+from apollo_checkpoint import (  # noqa: E402
     CHECKPOINT_REPO, CHECKPOINT_REVISION, CHECKPOINT_SHA256, verified_checkpoint,
 )
 from look2hear.models import BaseModel  # noqa: E402

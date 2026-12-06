@@ -15,17 +15,14 @@ htmlcov/
 /macOS/.build/
 /macOS/.swiftpm/
 xcuserdata/
+*.profraw
+*.xcresult/
+/benchmarks/
 
-# macOS and local Apollo artifacts
+# macOS and local models or media
 *.DS_Store
 /media/
-/asserts/
 /models/
-/smoke_test_output/
-/hdf5_datas/
-/eval/
-/codec-test/
-/Exps/
 *.pth
 *.pt
 *.ckpt

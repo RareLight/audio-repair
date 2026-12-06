@@ -1,10 +1,10 @@
 """Run with AUDIO_REPAIR_NATIVE_WORKER set to the built Swift executable."""
 
+import hashlib
 import json
 import os
 import signal
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -15,14 +15,68 @@ from unittest import mock
 import numpy as np
 import soundfile as sf
 
-from audio_repair.app_worker import file_digest
-from tests.cli.test_balance import DURATION, pa_mix
-from tests.cli.test_equalization import colored_noise, treble_noise, voiced_bed
-
-
 WORKER = os.environ.get("AUDIO_REPAIR_NATIVE_WORKER")
 RATE = 48_000
 NORMAL_TOLERANCE = 2e-6
+
+
+DURATION = 18
+
+
+def pa_mix(*, bias=0, movement=None, lag=0):
+    rng = np.random.default_rng(182)
+    count = RATE * DURATION
+    frequencies = np.fft.rfftfreq(count, 1 / RATE)
+    channels = rng.standard_normal((3, count))
+    shape = (np.maximum(frequencies, 200) / 200) ** -0.5
+    shared = 0.14 * np.fft.irfft(np.fft.rfft(channels[0]) * shape)
+    level = bias
+    if movement is not None:
+        times, shifts = movement
+        level = bias + np.interp(np.arange(count) / RATE, times, shifts)
+    right = np.r_[np.zeros(lag), shared[:count - lag]]
+    return np.column_stack((shared * 10 ** (level / 20), right)) + 0.003 * channels[1:].T
+
+
+def colored_noise(seconds, *corrections, rate=RATE):
+    noise = np.random.default_rng(821).normal(size=rate * seconds)
+    frequencies = np.fft.rfftfreq(len(noise), 1 / rate).clip(min=35)
+    pink = np.fft.rfft(noise) / np.sqrt(frequencies)
+    response = sum(db * np.exp(-0.5 * (np.log2(frequencies / center) / 0.33) ** 2)
+                   for center, db in corrections)
+    audio = np.fft.irfft(pink * 10 ** (response / 20))
+    return 0.07 * audio / audio.std()
+
+
+def treble_noise(seconds, spans, band=(5100, 9200), rate=RATE):
+    frames = seconds * rate
+    noise = np.random.default_rng(91).normal(size=frames)
+    frequencies = np.fft.rfftfreq(frames, 1 / rate)
+    signal = np.fft.irfft(np.fft.rfft(noise) * ((frequencies >= band[0]) & (frequencies < band[1])))
+    signal *= 0.09 / signal.std()
+    output = np.zeros(frames)
+    for start, end in spans:
+        first, last = round(start * rate), round(end * rate)
+        fade = min((last - first) // 2, 200)
+        envelope = np.ones(last - first)
+        envelope[:fade] = np.linspace(0, 1, fade)
+        envelope[-fade:] = np.linspace(1, 0, fade)
+        output[first:last] = signal[first:last] * envelope
+    return output
+
+
+def voiced_bed(seconds):
+    time = np.arange(seconds * RATE) / RATE
+    return (0.11 * np.sin(2 * np.pi * 210 * time) + 0.045 * np.sin(2 * np.pi * 630 * time)
+            + 0.024 * np.sin(2 * np.pi * 1470 * time))
+
+
+def file_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as contents:
+        for block in iter(lambda: contents.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def clock(seconds):
@@ -47,21 +101,17 @@ class NativeWorkerTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
 
-    def request(self, operation, *, native=True, failure=None, **fields):
+    def request(self, operation, *, failure=None, **fields):
         request = dict(version=1, operation=operation, requestID=str(uuid.uuid4()), **fields)
         path = self.root / "request.json"
         path.write_text(json.dumps(request))
-        env = dict(os.environ, HF_HUB_OFFLINE="1")
-        if native:
-            # Apollo inference and conventional repairs run without the Python adapter.
-            env.update(AUDIO_REPAIR_APOLLO_PYTHON="/unavailable-apollo", PYTHONPATH="/unavailable-workspace")
-            if not fields.get("recipe", {}).get("restore"):
-                env["AUDIO_REPAIR_APOLLO_MODELS"] = "/unavailable-models"
-            if not fields.get("recipe", {}).get("stemBalance"):
-                env["AUDIO_REPAIR_DEMUCS"] = "/unavailable-demucs"
+        env = os.environ.copy()
+        if not fields.get("recipe", {}).get("restore"):
+            env["AUDIO_REPAIR_APOLLO_MODELS"] = "/unavailable-models"
+        if not fields.get("recipe", {}).get("stemBalance"):
+            env["AUDIO_REPAIR_DEMUCS"] = "/unavailable-demucs"
         run = subprocess.run(
-            [WORKER, str(path)] if native else [sys.executable, "-m", "audio_repair.app_worker", str(path)],
-            capture_output=True, text=True, env=env, check=False, timeout=240,
+            [WORKER, str(path)], capture_output=True, text=True, env=env, check=False, timeout=240,
         )
         events = [json.loads(line) for line in run.stdout.splitlines()]
         self.assertTrue(events, run.stderr)
@@ -75,11 +125,11 @@ class NativeWorkerTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0)
         return events
 
-    def stereo(self, source, native=True):
-        inspection = self.request("inspect", native=native, source=str(source))[-1]["inspection"]
+    def stereo(self, source):
+        inspection = self.request("inspect", source=str(source))[-1]["inspection"]
         return dict(source=str(source), identity=inspection["identity"], stream=inspection["tracks"][0]["index"])
 
-    def render(self, selected, settings, *, native, label, reference=None, interval=None):
+    def render(self, selected, settings, *, label, reference=None, interval=None):
         folder = self.root / label
         folder.mkdir()
         args = dict(selected, recipe=settings, destination=str(folder), job=str(uuid.uuid4()),
@@ -87,28 +137,21 @@ class NativeWorkerTests(unittest.TestCase):
         if reference:
             args["reference"] = reference
         if interval:
-            events = self.request("preview", native=native, **args, passage=interval, cache=str(folder))
+            events = self.request("preview", **args, passage=interval, cache=str(folder))
             self.assertEqual([item["event"] for item in events if item["event"] in ("original", "preview")],
                              ["original", "preview"])
             return events[-1]["stages"], folder / "preview.wav"
-        result = self.request("export", native=native, **args)[-1]["receipt"]
+        result = self.request("export", **args)[-1]["receipt"]
         return result["stages"], Path(result["path"])
 
-    def equivalent(self, py, swift, tolerance=NORMAL_TOLERANCE):
-        py_stage, py_path = py
-        swift_stage, swift_path = swift
-        for key in ("restore", "autoEQ", "deessing", "deessEvents", "balance", "balanceReferenceUsed"):
-            self.assertEqual(swift_stage[key], py_stage[key], (key, py_stage, swift_stage))
-        self.assertAlmostEqual(py_stage["balancePeakDB"], swift_stage["balancePeakDB"], delta=2e-5)
-        self.assertEqual(len(py_stage["bands"]), len(swift_stage["bands"]))
-        for old, new in zip(py_stage["bands"], swift_stage["bands"]):
-            for key in ("frequency", "gain_db", "q"):
-                self.assertAlmostEqual(old[key], new[key], delta=1e-7)
-        a, rate = sf.read(py_path, dtype="float32")
-        b, swift_rate = sf.read(swift_path, dtype="float32")
-        self.assertEqual(rate, swift_rate)
-        np.testing.assert_allclose(a, b, rtol=0, atol=tolerance)
-        return b
+    def equivalent(self, export, preview):
+        export_stages, export_path = export
+        preview_stages, preview_path = preview
+        self.assertEqual(preview_stages, export_stages)
+        a, rate = sf.read(export_path, dtype="float32")
+        b, preview_rate = sf.read(preview_path, dtype="float32")
+        self.assertEqual(rate, preview_rate)
+        np.testing.assert_allclose(a, b, rtol=0, atol=NORMAL_TOLERANCE)
 
     def test_media_tool_inherits_request_group(self):
         source = self.root / "source.wav"
@@ -144,12 +187,13 @@ class NativeWorkerTests(unittest.TestCase):
         sf.write(source, raw, RATE, subtype="FLOAT")
         settings = recipe(balance=True)
         selected = self.stereo(source)
-        py = self.render(selected, settings, native=False, label="balance-reference")
-        swift = self.render(selected, settings, native=True, label="balance-swift")
-        wet = self.equivalent(py, swift)
+        swift = self.render(selected, settings, label="balance-swift")
+        wet, rate = sf.read(swift[1], dtype="float32")
+        self.assertEqual((rate, wet.shape), (RATE, raw.shape))
         np.testing.assert_array_equal(wet[:, 1], raw[:, 1])
         np.testing.assert_array_equal(wet[15 * RATE:], raw[15 * RATE:])
         self.assertEqual(swift[0]["balance"], "applied")
+        self.assertAlmostEqual(swift[0]["balancePeakDB"], 2.60, delta=0.05)
 
     def test_reference_trim_on_44100_and_96000_grids(self):
         for rate in (44_100, 96_000):
@@ -161,11 +205,8 @@ class NativeWorkerTests(unittest.TestCase):
                 selected = self.stereo(source)
                 ref = passage(0, 4)
                 interval = passage(5.17, 2.23)
-                py = self.render(selected, settings, native=False, label=f"reference-py-{rate}",
-                                 reference=ref, interval=interval)
-                swift = self.render(selected, settings, native=True, label=f"reference-swift-{rate}",
+                swift = self.render(selected, settings, label=f"reference-swift-{rate}",
                                     reference=ref, interval=interval)
-                self.equivalent(py, swift)
                 self.assertTrue(swift[0]["balanceReferenceUsed"])
                 wet, _ = sf.read(swift[1])
                 self.assertAlmostEqual(20 * np.log10(np.linalg.norm(wet[:, 0]) / np.linalg.norm(wet[:, 1])),
@@ -181,9 +222,9 @@ class NativeWorkerTests(unittest.TestCase):
                 sf.write(source, np.column_stack((audio, -audio)), RATE, subtype="FLOAT")
                 settings = recipe(auto_eq=True)
                 selected = self.stereo(source)
-                py = self.render(selected, settings, native=False, label=f"eq-reference-{index}")
-                swift = self.render(selected, settings, native=True, label=f"eq-swift-{index}")
-                wet = self.equivalent(py, swift, tolerance=1e-5)
+                swift = self.render(selected, settings, label=f"eq-swift-{index}")
+                wet, rate = sf.read(swift[1])
+                self.assertEqual((rate, wet.shape), (RATE, (len(audio), 2)))
                 np.testing.assert_array_equal(wet[:, 0], -wet[:, 1])
                 if index == 0:
                     self.assertTrue(swift[0]["bands"])
@@ -200,13 +241,13 @@ class NativeWorkerTests(unittest.TestCase):
         trims, cuts = [], []
         for step in range(5):
             settings = dict(defaults, balanceStrength=step, autoEQStrength=step)
-            stages, path = self.render(selected, settings, native=True, label=f"strength-{step}",
+            stages, path = self.render(selected, settings, label=f"strength-{step}",
                                        reference=passage(0, 4), interval=interval)
             trims.append(stages["balancePeakDB"])
             cuts.append(max(-band["gain_db"] for band in stages["bands"]))
             self.assertTrue(all(band["gain_db"] <= 1 for band in stages["bands"]))
             if step == 2:
-                default_stages, default_path = self.render(selected, defaults, native=True, label="regular",
+                default_stages, default_path = self.render(selected, defaults, label="regular",
                                                            reference=passage(0, 4), interval=interval)
                 self.assertEqual(stages, default_stages)
                 np.testing.assert_array_equal(sf.read(path)[0], sf.read(default_path)[0])
@@ -223,7 +264,7 @@ class NativeWorkerTests(unittest.TestCase):
         selected = self.stereo(sibilance)
         levels = []
         for step in (0, 2, 4):
-            stages, path = self.render(selected, dict(recipe(auto_eq=True), autoEQStrength=step), native=True,
+            stages, path = self.render(selected, dict(recipe(auto_eq=True), autoEQStrength=step),
                                        label=f"sibilance-{step}")
             wet, rate = sf.read(path)
             self.assertEqual(rate, RATE)
@@ -279,9 +320,8 @@ class NativeWorkerTests(unittest.TestCase):
         selected = self.stereo(source)
         interval = passage(5, 3)
         reference = passage(0, 4)
-        py = self.render(selected, settings, native=False, label="movie-reference", reference=reference, interval=interval)
-        swift = self.render(selected, settings, native=True, label="movie-swift", reference=reference, interval=interval)
-        self.equivalent(py, swift)
+        swift = self.render(selected, settings, label="movie-swift", reference=reference, interval=interval)
+        self.assertEqual(sf.info(swift[1]).frames, 3 * RATE)
         job = str(uuid.uuid4())
         journal = self.root / "publication.json"
         base = self.root / "show.eq.balance.mkv"
@@ -351,14 +391,13 @@ class NativeWorkerTests(unittest.TestCase):
         source = self.root / "listen.wav"
         sf.write(source, np.zeros((RATE, 2)), RATE, subtype="FLOAT")
         selected = self.stereo(source)
-        for engine, expected in ((True, "requires the Demucs assets"), (False, "requires the Swift worker")):
-            cache = self.root / f"takes-{engine}"
-            cache.mkdir()
-            with mock.patch.dict(os.environ, {"AUDIO_REPAIR_DEMUCS": "/unavailable-demucs"}):
-                listened = self.request("listen", **selected, native=engine, passage=passage(0, 0.5), cache=str(cache))[-1]
-                self.assertEqual(listened["original"]["frames"], RATE // 2)
-                self.request("preview", **selected, native=engine, recipe=recipe(stem="vocals"),
-                             passage=passage(0, 0.5), cache=str(cache), failure=expected)
+        cache = self.root / "takes"
+        cache.mkdir()
+        with mock.patch.dict(os.environ, {"AUDIO_REPAIR_DEMUCS": "/unavailable-demucs"}):
+            listened = self.request("listen", **selected, passage=passage(0, 0.5), cache=str(cache))[-1]
+            self.assertEqual(listened["original"]["frames"], RATE // 2)
+            self.request("preview", **selected, recipe=recipe(stem="vocals"), passage=passage(0, 0.5),
+                         cache=str(cache), failure="requires the Demucs assets")
 
     @unittest.skipUnless(os.environ.get("AUDIO_REPAIR_DEMUCS"), "configure the Demucs assets")
     def test_demucs_keeps_source_bandwidth_and_preview_grid(self):
@@ -372,7 +411,7 @@ class NativeWorkerTests(unittest.TestCase):
         sf.write(source, dry, rate, subtype="FLOAT")
         selected = self.stereo(source)
         settings = recipe(stem="vocals")
-        stages, output = self.render(selected, settings, native=True, label="stem-export")
+        stages, output = self.render(selected, settings, label="stem-export")
         after, output_rate = sf.read(output, dtype="float32")
         self.assertEqual((output_rate, after.shape), (rate, (count, 2)))
         self.assertEqual(stages["stemBalance"], dict(gains=dict(vocals=-6)))
@@ -382,14 +421,14 @@ class NativeWorkerTests(unittest.TestCase):
         self.assertGreater(float(np.sqrt(np.mean(delta ** 2))), NORMAL_TOLERANCE)
         # The stem estimate was bandwidth-limited. The original 29 kHz component survives the remix.
         self.assertLess(float(np.max(np.abs(treble @ delta / (treble @ treble)))), 1e-5)
-        preview = self.render(selected, settings, native=True, label="stem-preview", interval=passage(0, 3))
+        preview = self.render(selected, settings, label="stem-preview", interval=passage(0, 3))
         self.equivalent((stages, output), preview)
 
         gains = dict(vocals=-6, drums=4, bass=-2, other=3)
         expected = after.copy()
         for stem, gain in list(gains.items())[1:]:
             single = dict(recipe(), stemBalance=dict(gains={stem: gain}))
-            _, path = self.render(selected, single, native=True, label=f"stem-{stem}")
+            _, path = self.render(selected, single, label=f"stem-{stem}")
             expected += sf.read(path, dtype="float32")[0] - dry
 
         model = Path(os.environ["AUDIO_REPAIR_DEMUCS"]).resolve()
@@ -404,7 +443,7 @@ class NativeWorkerTests(unittest.TestCase):
         with mock.patch.dict(os.environ, dict(AUDIO_REPAIR_DEMUCS=str(instrumented), DEMUCS_TEST_CALLS=str(invocations),
                                              DEMUCS_TEST_HELPER=str(model / executable.name))):
             full = dict(recipe(), stemBalance=dict(gains=gains))
-            multi, path = self.render(selected, full, native=True, label="multiple-stems")
+            multi, path = self.render(selected, full, label="multiple-stems")
         self.assertEqual(invocations.read_text().splitlines(), ["run"])
         self.assertEqual(multi["stemBalance"], full["stemBalance"])
         samples, actual_rate = sf.read(path, dtype="float32")
@@ -421,25 +460,10 @@ class NativeWorkerTests(unittest.TestCase):
         sf.write(source, np.column_stack((audio, audio * 0.86)), 44_100, subtype="FLOAT")
         settings = dict(recipe(restore=True, balance=True, auto_eq=True), stemBalance=dict(gains=dict(drums=-6, bass=3)))
         stage, output = self.render(self.stereo(source), settings,
-                                    native=True, label="all-repairs")
+                                    label="all-repairs")
         self.assertEqual(sf.info(output).frames, frames)
         self.assertEqual(stage["processingOrder"], ["restore", "stemBalance", "balance", "autoEQ"])
         self.assertEqual(stage["device"], "Core ML")
-
-    @unittest.skipUnless(os.environ.get("AUDIO_REPAIR_APOLLO_MODELS"), "configure the Apollo Core ML model assets")
-    def test_apollo_real_model_matches_reference_across_a_seam(self):
-        source = self.root / "apollo.wav"
-        rate = 44_100
-        t = np.arange(rate * 8 + 323) / rate
-        voiced = 0.10 * np.sin(t * (2 * np.pi * 330)) + 0.027 * np.sin(t * (2 * np.pi * 999))
-        audio = voiced + np.random.default_rng(9).normal(0, 0.002, size=t.size)
-        sf.write(source, np.column_stack((audio, audio * 0.9)), rate, subtype="FLOAT")
-        settings = recipe(restore=True)
-        selected = self.stereo(source)
-        py = self.render(selected, settings, native=False, label="apollo-reference")
-        swift = self.render(selected, settings, native=True, label="apollo-swift")
-        self.assertEqual(swift[0]["device"], "Core ML")
-        self.equivalent(py, swift, tolerance=2e-6)
 
     @unittest.skipUnless(os.environ.get("AUDIO_REPAIR_APOLLO_MODELS"), "configure the Apollo Core ML model assets")
     def test_apollo_short_preview_and_export_share_the_source_grid(self):
@@ -452,14 +476,12 @@ class NativeWorkerTests(unittest.TestCase):
                 sf.write(source, audio, rate, subtype="FLOAT")
                 selected = self.stereo(source)
                 settings = recipe(restore=True)
-                stages, exported = self.render(selected, settings, native=True, label=f"export-{count}")
+                stages, exported = self.render(selected, settings, label=f"export-{count}")
                 self.assertEqual(stages["device"], "Core ML")
                 self.assertEqual(sf.info(exported).frames, count)
                 if count == rate // 2 + 17:
-                    reference = self.render(selected, settings, native=False, label="reference-short")
-                    self.equivalent(reference, (stages, exported))
                     # Keep the whole short file in the preview, including its non-hop-aligned tail.
-                    preview = self.render(selected, settings, native=True, label="preview-short", interval=passage(0, 1))
+                    preview = self.render(selected, settings, label="preview-short", interval=passage(0, 1))
                     self.assertEqual(preview[0]["device"], "Core ML")
                     self.assertEqual(sf.info(preview[1]).frames, count)
                     self.equivalent((stages, exported), preview)
@@ -472,10 +494,11 @@ class NativeWorkerTests(unittest.TestCase):
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(audio), "-c:a", "aac", str(source)], check=True)
         selected = self.stereo(source)
         settings = recipe(balance=True)
-        py = self.render(selected, settings, native=False, label="aac-reference")
-        swift = self.render(selected, settings, native=True, label="aac-swift")
-        self.equivalent(py, swift)
-        self.assertEqual(sf.info(swift[1]).frames, sf.info(py[1]).frames)
+        swift = self.render(selected, settings, label="aac-swift")
+        decoded = self.root / "decoded.wav"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(source),
+                        "-c:a", "pcm_f32le", str(decoded)], check=True)
+        self.assertEqual(sf.info(swift[1]).frames, sf.info(decoded).frames)
 
     def test_preserves_vfr_companions_and_chapters(self):
         audio = self.root / "stereo.wav"
@@ -507,7 +530,7 @@ class NativeWorkerTests(unittest.TestCase):
         self.assertEqual(result["tracks"][1]["title"], "Companion")
         self.assertEqual(result["tracks"][0]["chapters"][0]["title"], "Opening")
 
-    def test_recovers_legacy_flac_and_refuses_overwrite(self):
+    def test_recovers_uncommitted_flac_and_refuses_overwrite(self):
         audio = self.root / "headroom.wav"
         t = np.arange(RATE * 3) / RATE
         samples = 1.2 * np.sin(2 * np.pi * 440 * t)
@@ -517,8 +540,10 @@ class NativeWorkerTests(unittest.TestCase):
         settings = dict(selected, recipe=recipe(balance=True), delivery="flac", job=str(uuid.uuid4()), journal=str(journal))
         self.request("export", **settings, allowAttenuation=False, failure="attenuation")
         self.request("export", **settings, output=str(audio), failure="extension")
-        prior = self.request("export", native=False, **settings)[-1]["receipt"]
+        prior = self.request("export", **settings)[-1]["receipt"]
         record = json.loads(journal.read_text())
+        record.pop("committed")
+        journal.write_text(json.dumps(record))
         resumed = self.request("recover", job=settings["job"], attempt=record["attempt"], journal=str(journal))[-1]["receipt"]
         self.assertEqual(prior["sha256"], resumed["sha256"])
         self.assertLess(resumed["gain"], 1)
