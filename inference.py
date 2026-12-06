@@ -80,7 +80,10 @@ def save_audio(file_path, audio, sample_rate):
     output_path = Path(file_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     audio = audio.detach().squeeze(0).to("cpu").numpy().T
-    sf.write(output_path, audio, sample_rate, subtype="FLOAT")
+    if audio.nbytes + 4096 >= 2**32:
+        sf.write(output_path, audio, sample_rate, format="RF64", subtype="FLOAT")
+    else:
+        sf.write(output_path, audio, sample_rate, subtype="FLOAT")
 
 
 def resolve_chunking(chunk_seconds, overlap_seconds, chunk_pad_seconds=0.0):

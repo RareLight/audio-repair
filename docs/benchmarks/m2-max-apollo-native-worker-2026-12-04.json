@@ -1,0 +1,47 @@
+{
+  "date": "2026-12-04",
+  "machine": "Apple M2 Max, 32 GiB, macOS 27.2.1, Xcode 27.2",
+  "method": "One 12-second native preview and one complete 120-second float WAV export per engine, run sequentially on the same stereo input with Restore selected. The native worker came from the Release Xcode app. The Python reference ran PyTorch 2.11 on MPS. /usr/bin/time -l measured each worker process. Footprint and resident set size cover different resources, and neither is total system memory. Outputs were compared after encoding and verification.",
+  "fixture": "media/smoke-tests/input-120.wav",
+  "sha256": "2bb5a15905ed4c6151300641b3258723c220cab9afe9ee916fc086019a79c07b",
+  "nativePreview": {
+    "processWallSeconds": 4.15,
+    "peakMemoryFootprintBytes": 6934610904,
+    "maximumResidentSetBytes": 226344960
+  },
+  "coreML": {
+    "processWallSeconds": 30.82,
+    "peakMemoryFootprintBytes": 6932399160,
+    "maximumResidentSetBytes": 222445568,
+    "receiptStats": {
+      "peakWorkerRSSBytes": 222445568,
+      "engine": "swift-v2",
+      "elapsedSeconds": 30.809427
+    },
+    "device": "Core ML"
+  },
+  "torchMPS": {
+    "processWallSeconds": 50.19,
+    "peakMemoryFootprintBytes": 7978305216,
+    "maximumResidentSetBytes": 682147840,
+    "receiptStats": {
+      "elapsedSeconds": 49.896687666885555,
+      "peakWorkerRSSBytes": 671285248
+    },
+    "device": "mps"
+  },
+  "pcmComparison": {
+    "frames": 5292000,
+    "channels": 2,
+    "sampleRate": 44100,
+    "peakAbsDifference": 7.152557373046875e-07,
+    "rmsDifference": 7.076248473002005e-08,
+    "signalToDifferenceDB": 126.57526689573632
+  },
+  "verifiedFinishedPassageStartsSeconds": [
+    0,
+    77,
+    119
+  ],
+  "cancelledRestoreRecoveredWithoutDelivery": true
+}

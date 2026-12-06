@@ -85,7 +85,7 @@ def _spectral_power(windows: np.ndarray, taper: np.ndarray, bins: int, scale: fl
     return power
 
 
-def deess(source_path: Path, output_path: Path, keep_start: int, keep_frames: int) -> int:
+def deess(source_path: Path, output_path: Path, keep_start: int, keep_frames: int, *, format: str = "WAV") -> int:
     """Render linked split-band cuts and count the passages in the delivered interval."""
     with sf.SoundFile(str(source_path)) as source:
         rate = source.samplerate
@@ -111,7 +111,7 @@ def deess(source_path: Path, output_path: Path, keep_start: int, keep_frames: in
         first_kept_center = max(0, keep_start - size // 2 + 1)
         last_kept_center = min(source.frames, keep_start + keep_frames + size // 2)
         with sf.SoundFile(str(output_path), "x", samplerate=rate, channels=source.channels,
-                          format="WAV", subtype="FLOAT") as output:
+                          format=format, subtype="FLOAT") as output:
             for start in range(0, source.frames, block):
                 end = min(start + block, source.frames)
                 first_center = start - context

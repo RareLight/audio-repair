@@ -1,0 +1,33 @@
+import AudioRepairCore
+import SwiftUI
+
+struct RepairStrengthSlider: View {
+    let title: String
+    @Binding var amount: RepairStrength
+    @State private var draft: RepairStrength?
+
+    var body: some View {
+        let shown = draft ?? amount
+        VStack(alignment: .leading, spacing: 2) {
+            LabeledContent(title, value: shown.label)
+                .accessibilityHidden(true)
+            Slider(value: Binding(get: { Double(shown.rawValue) }, set: { value in
+                guard let step = RepairStrength(rawValue: Int(value.rounded())) else { return }
+                if draft == nil { amount = step } else { draft = step }
+            }), in: 0...4, step: 1) {
+                Text("\(title) strength")
+            } minimumValueLabel: {
+                Text("Min")
+            } maximumValueLabel: {
+                Text("Max")
+            } onEditingChanged: { editing in
+                if editing { draft = amount }
+                else if let draft { self.draft = nil; amount = draft }
+            }
+            .accessibilityValue(shown.label)
+            .help("Choose how strongly \(title) corrects this recording. Regular is the default.")
+        }
+        .frame(maxWidth: 330, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}

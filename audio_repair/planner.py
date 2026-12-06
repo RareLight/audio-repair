@@ -61,13 +61,15 @@ class Plan:
     default_output: DefaultOutput | None = None
     balance: bool = False
     balance_reference: SampleRequest | None = None
+    restore: bool = True
+    large_files: bool = False
 
     @property
     def sample_rate(self) -> int:
-        return (self.primary.sample_rate or SAMPLE_RATE) if self.auto_eq_only else SAMPLE_RATE
+        return SAMPLE_RATE if self.restore else (self.primary.sample_rate or SAMPLE_RATE)
 
     def estimate_ram(self, pcm_bytes: int) -> int:
-        if self.auto_eq_only:
+        if not self.restore:
             # Allow for a two-second analysis block, FFT work arrays, and tool overhead.
             window_bytes = min(pcm_bytes, 2 * self.sample_rate * self.primary.channels * 4)
             return 256 * 2**20 + 6 * window_bytes
@@ -112,16 +114,18 @@ def build_plan(
     auto_eq: bool = False, auto_eq_only: bool = False,
     balance: bool = False, balance_reference: SampleRequest | None = None,
     reserved_outputs: Collection[Path] = (),
+    restore: bool | None = None, large_files: bool = False,
 ) -> Plan:
     primary = select_audio(media, audio_stream_index)
+    restore = not auto_eq_only if restore is None else restore
     if balance_reference is not None:
         if not balance or primary.channels != 2:
             raise RepairError("A balance reference requires --balance and stereo input")
         if (balance_reference.start is None or balance_reference.start < 0
                 or not 3 <= balance_reference.duration <= 120):
             raise RepairError("A balance reference requires a start time and a duration of 3–120 seconds")
-    if auto_eq_only and primary.sample_rate is None:
-        raise RepairError("Auto EQ only requires a known input sample rate")
+    if not restore and primary.sample_rate is None:
+        raise RepairError("Processing without Apollo requires a known input sample rate")
     auto_eq = auto_eq or auto_eq_only
     sample_from_first_audio = sample is not None and sample.start is None
     picture = next(
@@ -156,7 +160,7 @@ def build_plan(
         stem = media.path.stem
         if sample is not None:
             stem += f".sample-{round(sample.start * 1000)}-{round(sample.duration * 1000)}"
-        processing = "" if auto_eq_only else REPAIR_SUFFIX
+        processing = REPAIR_SUFFIX if restore else ""
         if auto_eq:
             processing += EQ_SUFFIX
         if balance:
@@ -204,11 +208,12 @@ def build_plan(
         sample_picture=picture if sample_video else None, auto_eq=auto_eq, auto_eq_only=auto_eq_only,
         default_output=default_output,
         balance=balance, balance_reference=balance_reference,
+        restore=restore, large_files=large_files,
     )
     if duration is not None:
         pcm_bytes = ceil(duration * plan.sample_rate) * primary.channels * 4
         copies = 5 if sample_video else 4 if video or sample is not None else 3
-        copies += int(auto_eq) + int(auto_eq and not auto_eq_only) + plan.balance_scratch_copies
+        copies += 2 * int(auto_eq) + plan.balance_scratch_copies
         video_bytes = media.size if video else 0
         if sample_video:
             share = min(1, 2 * duration / media.duration) if media.duration else 1
@@ -256,7 +261,7 @@ def format_plan(plan: Plan, *, verbose: bool = True) -> str:
         lines.append(f"Output profile: {profile}")
     lines.append(f"Destination: {plan.output}")
     if plan.auto_eq:
-        mode = "Auto EQ only (Apollo skipped)" if plan.auto_eq_only else "Apollo followed by Auto EQ"
+        mode = "Apollo followed by Auto EQ" if plan.restore else "Auto EQ only (Apollo skipped)"
         lines.append(f"Processing: {mode}")
         lines.append("Analysis selects tonal EQ bands and detects sibilance.")
     if plan.balance:
@@ -280,7 +285,7 @@ def format_plan(plan: Plan, *, verbose: bool = True) -> str:
         else:
             source = f"{primary.sample_rate} Hz" if primary.sample_rate else "unknown"
             lines.append(f"Sample rate: {source} to {plan.sample_rate} Hz (conversion may be required)")
-        if not plan.auto_eq_only:
+        if plan.restore:
             lines.append(f"Requested device: {plan.device} (actual device determined at runtime)")
             lines.append(f"Chunking: {CHUNK_SECONDS} s, overlap {OVERLAP_SECONDS} s, "
                          f"context {CONTEXT_SECONDS} s per side, batch {CHUNK_BATCH_SIZE}")
@@ -289,7 +294,7 @@ def format_plan(plan: Plan, *, verbose: bool = True) -> str:
         else:
             lines.append(f"Estimated RAM: {plan.ram_bytes} bytes; scratch: {plan.scratch_bytes} bytes "
                          "(provisional, not a resource guarantee)")
-        device_check = "" if plan.auto_eq_only else "device availability, "
+        device_check = "device availability, " if plan.restore else ""
         lines.append("Deferred checks: decoded timeline and sample range, stream copy compatibility, "
                      f"{device_check}resource limits, and output validation.")
     if plan.duration is None:

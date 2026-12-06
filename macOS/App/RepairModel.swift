@@ -1,0 +1,1196 @@
+import AppKit
+import AudioRepairCore
+import Dispatch
+import Foundation
+import Observation
+
+@MainActor @Observable
+final class RepairModel {
+    static let reopenQueueLabel = "Reopen queue on next launch"
+    private static let reopenQueueKey = "reopenQueueOnLaunch"
+
+    var reopenQueueOnLaunch: Bool {
+        didSet { preferences.set(reopenQueueOnLaunch, forKey: Self.reopenQueueKey) }
+    }
+    var queue = QueueSnapshot()
+    var error: String?
+    var importNotes: String?
+    var exportMessage: String?
+    var exportFraction: Double?
+    var previewStatus: String?
+    var previewFraction: Double?
+    var listeningIssue: String?
+    var loading = false
+    var active: UUID?
+    var frozen = Set<UUID>()
+    var stopping = false
+    var matchLevels = true
+    var loop = false
+    var previewStages: StageResults?
+    var comparison: Comparison?
+    let player = AudioTransport()
+
+    struct FinishedPlaybackFallback {
+        var takes: Set<ListeningSide>
+        var takesToLocate: Set<ListeningSide>
+    }
+
+    private(set) var finishedPlaybackFallback: FinishedPlaybackFallback?
+
+    struct Comparison {
+        let baselineRecipe: Recipe
+        let previousSide: ListeningSide
+        var recipe: Recipe
+        var baseline: Trial?
+        var candidate: Trial?
+    }
+
+    enum ComparisonTake { case baseline, candidate }
+
+    struct Trial {
+        let original: AudioTake
+        let processed: AudioTake
+        let stages: StageResults?
+        let directory: URL
+        let recipe: Recipe
+    }
+
+    struct PreviewKey: Hashable {
+        let engine: String
+        let source: MediaIdentity
+        let stream: Int
+        let passage: Passage
+        let recipe: Recipe
+        let reference: Passage?
+        let listeningRate: Int?
+    }
+
+    struct PreviewRequest {
+        let key: PreviewKey
+        let recording: Recording
+        let comparisonTake: ComparisonTake?
+    }
+
+    private let preferences: UserDefaults
+    private let store: QueueStore
+    private let auditionRoot: URL
+    @ObservationIgnored private var cache: [(PreviewKey, Trial)] = []
+    @ObservationIgnored private var previewTask: Task<Void, Never>?
+    @ObservationIgnored private var listenTask: Task<Void, Never>?
+    @ObservationIgnored private var earlyReader: Task<Void, Never>?
+    @ObservationIgnored private var earlyDirectory: URL?
+    @ObservationIgnored private var batchTask: Task<Void, Never>?
+    @ObservationIgnored private var exportTask: Task<WorkerEvent, Error>?
+    @ObservationIgnored private var inspectionTask: Task<Void, Never>?
+    @ObservationIgnored private var recoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var pressureSource: (any DispatchSourceMemoryPressure)?
+    private var pressure: DispatchSource.MemoryPressureEvent = .normal
+    @ObservationIgnored private var stabilization: Task<Void, Never>?
+    @ObservationIgnored private var pending: PreviewRequest?
+    @ObservationIgnored private var runningPreview: PreviewRequest?
+    @ObservationIgnored private var previewToken = UUID()
+    @ObservationIgnored private var listenToken = UUID()
+    private var block: PlaybackBlock?
+    private var pinned: Trial?
+    private var pendingPreviewSeekPlay: Bool?
+    @ObservationIgnored private var useSingleSide: ListeningSide?
+    private var desiredSide: ListeningSide = .original
+    @ObservationIgnored private var isPrefetching = false
+    @ObservationIgnored private var prefetchFailed = false
+    @ObservationIgnored private var retryPreviewAt: Date?
+    @ObservationIgnored private var storageFailed = false
+    @ObservationIgnored private var isQuitting = false
+
+    var workspacePath: String {
+        didSet {
+            UserDefaults.standard.set(workspacePath, forKey: "workerWorkspace")
+            if oldValue != workspacePath {
+                cancelPreview()
+                comparison = nil
+                clearListening()
+                cache.removeAll()
+                inspectPending()
+                recoverInterrupted()
+            }
+        }
+    }
+
+    var workspace: URL { URL(fileURLWithPath: workspacePath, isDirectory: true) }
+    var worker: WorkerClient {
+        let native = Bundle.main.bundleURL.appending(path: "Contents/MacOS/audio-repair-worker")
+        return WorkerClient(workspace: workspace, nativeExecutable: native)
+    }
+    var selected: Recording? { queue.recordings.first { $0.id == queue.selected } }
+    var readyCount: Int { queue.frozenBatch().count }
+    var isBusy: Bool { !frozen.isEmpty }
+    var allowsParallelArtwork: Bool { pressure == .normal && !isBusy && !isPreviewActive }
+    var isPreviewActive: Bool { previewStatus != nil }
+    var hasCandidate: Bool { block?.candidate != nil }
+    var hasAlignedPair: Bool { block?.canSwitch == true }
+    var isAuditioningPreview: Bool { pinned != nil || comparison != nil }
+    var isPreviewOutdated: Bool {
+        guard comparison == nil, let pinned else { return false }
+        return selected?.recipe != pinned.recipe
+    }
+    var previewPlaybackRange: PreviewPlaybackRange? {
+        guard pinned != nil || comparison?.baseline != nil else { return nil }
+        return block?.previewRange(for: desiredSide)
+    }
+    var previewArtworkTakes: [AudioTake] {
+        guard previewPlaybackRange != nil, let block else { return [] }
+        let ordered = desiredSide == .original ? [block.original, block.candidate] : [block.candidate, block.original]
+        let takes = ordered.compactMap { $0 }
+        if takes.count == 2, takes[0] == takes[1] { return [takes[0]] }
+        return takes
+    }
+    var playbackRequested: Bool { pendingPreviewSeekPlay ?? player.isPlaying }
+    var canApplyComparison: Bool {
+        guard let item = selected, item.receipt == nil, item.attempt == nil, !frozen.contains(item.id) else { return false }
+        return comparison?.candidate != nil
+    }
+    var duration: Double { selected?.track?.duration?.seconds ?? 0 }
+    var passage: Passage { selected?.lastPassage ?? Passage(start: 0) }
+
+    init() {
+        var preferences = UserDefaults.standard
+        var database = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appending(path: "AudioRepair")
+        #if DEBUG
+        if let path = ProcessInfo.processInfo.environment["AUDIO_REPAIR_TEST_DATA"] {
+            database = URL(fileURLWithPath: path, isDirectory: true)
+        }
+        if let suite = ProcessInfo.processInfo.environment["AUDIO_REPAIR_TEST_PREFERENCES"],
+           let testPreferences = UserDefaults(suiteName: suite) {
+            preferences = testPreferences
+        }
+        #endif
+        self.preferences = preferences
+        let reopenQueue = preferences.object(forKey: Self.reopenQueueKey) as? Bool ?? true
+        reopenQueueOnLaunch = reopenQueue
+        store = QueueStore(directory: database)
+        auditionRoot = FileManager.default.temporaryDirectory
+            .appending(path: "AudioRepair-Audition", directoryHint: .isDirectory)
+            .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        workspacePath = UserDefaults.standard.string(forKey: "workerWorkspace")
+            ?? (Bundle.main.object(forInfoDictionaryKey: "AudioRepairWorkspace") as? String)
+            ?? FileManager.default.currentDirectoryPath
+        do {
+            queue = try store.loadForLaunch(reopenQueue: reopenQueue)
+        } catch {
+            storageFailed = true
+            self.error = "The saved queue could not be opened. Its file is still in Application Support."
+        }
+        player.stop(position: selected?.lastPassage.start.seconds ?? 0)
+        player.deviceChanged = { [weak self] in
+            guard let self else { return }
+            let playing = player.isPlaying
+            let position = player.position
+            player.resetRoute()
+            seek(position, play: playing, preservePassage: true)
+        }
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.resourcePressureChanged() }
+        }
+        source.resume()
+        pressureSource = source
+    }
+
+    func start() async {
+        #if DEBUG
+        if queue.recordings.isEmpty,
+           let path = ProcessInfo.processInfo.environment["AUDIO_REPAIR_TEST_SOURCE"] {
+            add([URL(fileURLWithPath: path)])
+        }
+        #endif
+        inspectPending()
+        recoverInterrupted()
+        while !Task.isCancelled {
+            tick()
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+    }
+
+    func edit(_ id: UUID, _ update: (inout Recording) -> Void) {
+        guard !frozen.contains(id), let index = queue.recordings.firstIndex(where: { $0.id == id }) else { return }
+        update(&queue.recordings[index])
+        persist()
+    }
+
+    @discardableResult private func persist() -> Bool {
+        guard !storageFailed else { return false }
+        do {
+            try store.save(queue)
+            return true
+        } catch {
+            self.error = "The queue could not be saved. \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func setDefaults(_ recipe: Recipe) {
+        queue.defaults = recipe
+        persist()
+    }
+
+    func setDestination(_ url: URL?) {
+        queue.destination = url?.path
+        persist()
+    }
+
+    func select(_ id: UUID?) {
+        guard id != queue.selected else { return }
+        cancelPreview()
+        comparison = nil
+        previewStages = nil
+        clearListening()
+        queue.selected = id
+        player.stop(position: selected?.lastPassage.start.seconds ?? 0)
+        persist()
+    }
+
+    func add(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        Task {
+            let found = await Task.detached(priority: .utility) { Self.discover(urls) }.value
+            let existing = Set(queue.recordings.map(\.path))
+            let files = found.files.filter { !existing.contains($0.path) }
+            queue.recordings.append(contentsOf: files.map {
+                Recording(path: $0.path, recipe: queue.defaults, discoveredFromFolder: $0.discovered)
+            })
+            if queue.selected == nil { queue.selected = queue.recordings.first?.id }
+            importNotes = found.issue
+            persist()
+            inspectPending()
+        }
+    }
+
+    private nonisolated static func discover(_ urls: [URL]) -> (files: [(path: String, discovered: Bool)], issue: String?) {
+        let manager = FileManager.default
+        var results = Set<String>()
+        var files: [(path: String, discovered: Bool)] = []
+        var skipped = 0
+        for url in urls where url.isFileURL {
+            let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
+            var directory: ObjCBool = false
+            if manager.fileExists(atPath: resolved.path, isDirectory: &directory), directory.boolValue {
+                guard let items = try? manager.contentsOfDirectory(at: resolved,
+                       includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else {
+                    skipped += 1
+                    continue
+                }
+                for item in items.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
+                    let name = item.deletingPathExtension().lastPathComponent.lowercased()
+                        .replacingOccurrences(of: "-(?:[2-9]|[1-9][0-9]+)$", with: "", options: .regularExpression)
+                    guard ![".repaired", ".eq", ".balance"].contains(where: { name.hasSuffix($0) }),
+                          !["m3u", "m3u8", "ffconcat"].contains(item.pathExtension.lowercased()),
+                          (try? item.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+                    let path = item.resolvingSymlinksInPath().path
+                    if results.insert(path).inserted { files.append((path, true)) }
+                }
+            } else if results.insert(resolved.path).inserted {
+                files.append((resolved.path, false))
+            } else if let index = files.firstIndex(where: { $0.path == resolved.path }) {
+                files[index].discovered = false
+            }
+        }
+        return (files, skipped == 0 ? nil : "\(skipped) folder(s) could not be read.")
+    }
+
+    func inspectPending() {
+        guard !isQuitting, inspectionTask == nil, worker.isConfigured else { return }
+        inspectionTask = Task {
+            defer { inspectionTask = nil }
+            while let next = queue.recordings.first(where: { $0.inspection == nil && $0.importIssue == nil }) {
+                do {
+                    let inspected = try await worker.run(WorkerRequest(.inspect, recording: next))
+                    try Task.checkCancellation()
+                    guard let inspection = inspected.inspection else { throw WorkerError.protocolViolation }
+                    if next.discoveredFromFolder == true, inspection.hasAudio == false {
+                        remove(next.id)
+                        continue
+                    }
+                    if queue.recordings.contains(where: { $0.id != next.id && $0.inspection?.identity == inspection.identity }) {
+                        remove(next.id)
+                        continue
+                    }
+                    edit(next.id) {
+                        $0.inspection = inspection
+                        $0.stream = inspection.preferredTrack?.index
+                        $0.delivery = inspection.video ? .mkv : .flac
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    if next.discoveredFromFolder == true {
+                        remove(next.id)
+                    } else {
+                        edit(next.id) { $0.importIssue = error.localizedDescription }
+                    }
+                }
+            }
+        }
+    }
+
+    func retryInspection(_ recording: Recording) {
+        edit(recording.id) { $0.importIssue = nil; $0.inspection = nil }
+        inspectPending()
+    }
+
+    func remove(_ id: UUID) {
+        guard !frozen.contains(id), queue.recordings.first(where: { $0.id == id })?.attempt == nil else { return }
+        if queue.selected == id { select(nil) }
+        queue.recordings.removeAll { $0.id == id }
+        if queue.selected == nil { select(queue.recordings.first?.id) }
+        persist()
+    }
+
+    func enqueueAgain(_ item: Recording) {
+        let copy = item.queuedAgain()
+        queue.recordings.append(copy)
+        select(copy.id)
+    }
+
+    func changeTrack(_ item: Recording, _ stream: Int) {
+        edit(item.id) {
+            $0.stream = stream
+            $0.lastPassage = Passage(start: 0)
+            $0.exportIssue = nil
+        }
+        comparison = nil
+        cancelPreview()
+        clearListening()
+    }
+
+    func changeRecipe(_ recipe: Recipe) {
+        guard let selected, selected.recipe != recipe, !frozen.contains(selected.id) else { return }
+        edit(selected.id) { $0.recipe = recipe; $0.exportIssue = nil }
+        // Keep the existing audition available until the user explicitly renders these settings.
+        cancelPreview()
+        if pinned != nil { previewStages = nil }
+    }
+
+    func setLength(_ length: Double) {
+        guard let id = queue.selected else { return }
+        let playing = playbackRequested
+        changePassage(id, to: Passage(start: passage.start, duration: length))
+        seek(passage.start.seconds, play: playing, preservePassage: true)
+    }
+
+    func savePassage() {
+        guard let item = selected, let stream = item.stream else { return }
+        edit(item.id) {
+            guard !$0.passages.contains(where: { $0.stream == stream && $0.range == passage }) else { return }
+            $0.passages.append(SavedPassage(stream: stream, range: passage))
+        }
+    }
+
+    private func updatePassage(_ id: UUID, _ passage: Passage) {
+        guard let index = queue.recordings.firstIndex(where: { $0.id == id }) else { return }
+        queue.recordings[index].lastPassage = passage
+        persist()
+    }
+
+    func choosePassage(_ passage: Passage) {
+        guard let id = queue.selected else { return }
+        let playing = playbackRequested
+        changePassage(id, to: passage)
+        seek(passage.start.seconds, play: playing, preservePassage: true)
+    }
+
+    private func changePassage(_ id: UUID, to passage: Passage) {
+        if isAuditioningPreview { desiredSide = .original }
+        updatePassage(id, passage)
+        cancelPreview()
+        pinned = nil
+        previewStages = nil
+        comparison?.baseline = nil
+        comparison?.candidate = nil
+    }
+
+    func pinReference() {
+        guard let item = selected, let stream = item.stream else { return }
+        edit(item.id) { $0.reference = SavedPassage(stream: stream, range: passage) }
+        invalidatePreview()
+    }
+
+    func clearReference() {
+        guard let id = queue.selected else { return }
+        edit(id) { $0.reference = nil }
+        invalidatePreview()
+    }
+
+    private func invalidatePreview() {
+        let hadTrial = isAuditioningPreview
+        comparison = nil
+        pinned = nil
+        previewStages = nil
+        cancelPreview()
+        if hadTrial {
+            desiredSide = .original
+            seek(player.position, play: player.isPlaying, preservePassage: true)
+        }
+    }
+
+    func relink(_ item: Recording, to url: URL, finished: Bool) {
+        Task {
+            var input = WorkerRequest(.inspect)
+            input.source = url.path
+            do {
+                let output = try await worker.run(input)
+                let expected = finished ? item.receipt?.identity : item.inspection?.identity
+                guard let expected, output.inspection?.identity == expected else {
+                    throw WorkerError.failed("This file does not match the saved recording.")
+                }
+                edit(item.id) {
+                    if finished { $0.receipt?.path = url.path }
+                    else { $0.path = url.path }
+                }
+                if selected?.id == item.id {
+                    if item.receipt != nil { retryPair() }
+                    else { seek(passage.start.seconds, preservePassage: true) }
+                }
+            } catch {
+                listeningIssue = error.localizedDescription
+            }
+        }
+    }
+
+    func startBatch() {
+        let snapshot = queue.frozenBatch()
+        guard !isQuitting, batchTask == nil, !snapshot.isEmpty, worker.isConfigured, !storageFailed else {
+            if !worker.isConfigured { error = WorkerError.configuration.localizedDescription }
+            return
+        }
+        let destination = queue.destination
+        let client = worker
+        frozen = Set(snapshot.map(\.id))
+        stopping = false
+        batchTask = Task { [self] in
+            defer {
+                active = nil
+                frozen.removeAll()
+                exportMessage = nil
+                exportFraction = nil
+                stopping = false
+                batchTask = nil
+                tryPendingPreview()
+            }
+            for item in snapshot where !stopping {
+                active = item.id
+                exportFraction = nil
+                exportMessage = "Preparing export"
+                if let runningPreview, conflicts(item, runningPreview.recording) {
+                    deferRunningPreview()
+                    await previewTask?.value
+                }
+                guard !stopping, let index = queue.recordings.firstIndex(where: { $0.id == item.id }) else { break }
+                let attempt = UUID()
+                queue.recordings[index].attempt = attempt
+                queue.recordings[index].exportIssue = nil
+                guard persist() else { queue.recordings[index].attempt = nil; break }
+                do {
+                    let journal = try journalURL(job: item.id, attempt: attempt)
+                    var request = WorkerRequest(.export, recording: item)
+                    request.requestID = attempt
+                    request.destination = destination
+                    request.journal = journal.path
+                    let frozenRequest = request
+                    let task = Task {
+                        try await client.run(frozenRequest) { [weak self] event in
+                            guard event.event == .progress else { return }
+                            Task { @MainActor in
+                                guard let self, self.active == item.id, !self.stopping,
+                                      self.queue.recordings.first(where: { $0.id == item.id })?.attempt == attempt else { return }
+                                self.exportMessage = event.message
+                                self.exportFraction = event.fraction
+                            }
+                        }
+                    }
+                    exportTask = task
+                    do {
+                        let result = try await task.value
+                        guard let receipt = result.receipt else { throw WorkerError.protocolViolation }
+                        finish(item.id, receipt: receipt, journal: journal)
+                    } catch {
+                        let issue = error is CancellationError ? nil : error.localizedDescription
+                        await recover(item.id, attempt: attempt, failure: issue, client: client)
+                    }
+                    exportTask = nil
+                } catch {
+                    queue.recordings[index].attempt = nil
+                    queue.recordings[index].exportIssue = error.localizedDescription
+                    persist()
+                }
+            }
+        }
+    }
+
+    func stopBatch() {
+        guard batchTask != nil else { return }
+        stopping = true
+        exportTask?.cancel()
+    }
+
+    func prepareToQuit() async {
+        isQuitting = true
+        let listener = listenTask
+        let early = earlyReader
+        stopBatch()
+        cancelPreview()
+        clearListening()
+        inspectionTask?.cancel()
+        recoveryTask?.cancel()
+
+        await batchTask?.value
+        await previewTask?.value
+        await listener?.value
+        await early?.value
+        await inspectionTask?.value
+        await recoveryTask?.value
+        try? FileManager.default.removeItem(at: auditionRoot)
+    }
+
+    private func recoverInterrupted() {
+        guard !isQuitting, recoveryTask == nil, worker.isConfigured else { return }
+        recoveryTask = Task {
+            defer { recoveryTask = nil }
+            let interrupted = queue.recordings.filter { $0.attempt != nil && !frozen.contains($0.id) }
+            for item in interrupted where !Task.isCancelled {
+                if let attempt = item.attempt {
+                    await recover(item.id, attempt: attempt, failure: "Export was interrupted. You can run it again.",
+                                  client: worker)
+                }
+            }
+        }
+    }
+
+    func recheck(_ item: Recording) {
+        guard let attempt = item.attempt else { return }
+        Task { await recover(item.id, attempt: attempt, failure: "Export was interrupted. You can run it again.", client: worker) }
+    }
+
+    private func recover(_ id: UUID, attempt: UUID, failure: String?, client: WorkerClient) async {
+        guard queue.recordings.first(where: { $0.id == id })?.attempt == attempt else { return }
+        do {
+            let journal = try journalURL(job: id, attempt: attempt)
+            if FileManager.default.fileExists(atPath: journal.path) {
+                var request = WorkerRequest(.recover)
+                request.job = id
+                request.attempt = attempt
+                request.journal = journal.path
+                let result = try await client.run(request)
+                if let receipt = result.receipt { finish(id, receipt: receipt, journal: journal); return }
+            }
+            guard let index = queue.recordings.firstIndex(where: { $0.id == id && $0.attempt == attempt }) else { return }
+            queue.recordings[index].attempt = nil
+            queue.recordings[index].exportIssue = failure
+            queue.recordings[index].reviewRequired = false
+            if persist() { try? FileManager.default.removeItem(at: journal.deletingLastPathComponent()) }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard let index = queue.recordings.firstIndex(where: { $0.id == id && $0.attempt == attempt }) else { return }
+            queue.recordings[index].reviewRequired = true
+            queue.recordings[index].exportIssue = error.localizedDescription
+            persist()
+        }
+    }
+
+    private func journalURL(job: UUID, attempt: UUID) throws -> URL {
+        let location = store.directory.appending(path: "Attempts")
+            .appending(path: job.uuidString).appending(path: attempt.uuidString)
+        try FileManager.default.createDirectory(at: location, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        return location.appending(path: "publication.json")
+    }
+
+    private func finish(_ id: UUID, receipt: Receipt, journal: URL) {
+        guard let index = queue.recordings.firstIndex(where: { $0.id == id }) else { return }
+        let previousAttempt = queue.recordings[index].attempt
+        queue.recordings[index].attempt = nil
+        queue.recordings[index].receipt = receipt
+        queue.recordings[index].reviewRequired = false
+        queue.recordings[index].exportIssue = nil
+        if persist() {
+            try? FileManager.default.removeItem(at: journal.deletingLastPathComponent())
+            if selected?.id == id, !player.isPlaying { listenToFinished() }
+        } else {
+            queue.recordings[index].receipt = nil
+            queue.recordings[index].attempt = previousAttempt
+        }
+    }
+
+    private func resourcePressureChanged() {
+        guard let pressureSource else { return }
+        if pressureSource.data.contains(.critical) || pressureSource.data.contains(.warning) {
+            pressure = pressureSource.data
+            stabilization?.cancel()
+            stabilization = Task {
+                try? await Task.sleep(for: .seconds(2))
+                if !Task.isCancelled, active != nil, runningPreview != nil { deferRunningPreview() }
+            }
+        } else {
+            pressure = .normal
+            stabilization?.cancel()
+            stabilization = Task {
+                try? await Task.sleep(for: .seconds(5))
+                if !Task.isCancelled { tryPendingPreview() }
+            }
+        }
+    }
+
+    private func conflicts(_ export: Recording, _ preview: Recording) -> Bool {
+        if pressure != .normal { return true }
+        // Avoid competing for unified memory until simultaneous model runs are qualified.
+        if export.recipe.usesMachineLearning && preview.recipe.usesMachineLearning { return true }
+        let folder = export.outputFolder(queueDestination: queue.destination)
+        let temporary = FileManager.default.temporaryDirectory
+        let keys: Set<URLResourceKey> = [.volumeIdentifierKey, .volumeAvailableCapacityKey]
+        guard let exportVolume = try? folder.resourceValues(forKeys: keys),
+              let previewVolume = try? temporary.resourceValues(forKeys: keys),
+              let exportID = exportVolume.volumeIdentifier as? NSObject,
+              exportID == previewVolume.volumeIdentifier as? NSObject,
+              let available = exportVolume.volumeAvailableCapacity else { return false }
+        let seconds = export.track?.duration?.seconds ?? 0
+        let rate = export.recipe.restore ? 44_100 : (export.track?.rate ?? 48_000)
+        let hasStemBalance = export.recipe.activeStemBalance != nil
+        let copies = (export.delivery == .mkv ? 4 : 3) + (export.recipe.autoEQ ? 2 : 0)
+            + (export.recipe.balance ? 1 : 0) + (hasStemBalance ? 2 : 0)
+        let videoBytes = export.delivery == .mkv ? Double(export.inspection?.identity.size ?? 0) : 0
+        let modelScratch = hasStemBalance && rate != 44_100 ? 2 * 44_100.0 * 8 * seconds : 0
+        let required = Double(copies * rate * 8) * seconds + modelScratch + videoBytes + 1_073_741_824
+        return Double(available) < required
+    }
+
+    private func deferRunningPreview() {
+        guard let runningPreview else { return }
+        pending = pending ?? runningPreview
+        retryPreviewAt = Date().addingTimeInterval(5)
+        previewStatus = "Waiting for resources"
+        previewFraction = nil
+        previewToken = UUID()
+        previewTask?.cancel()
+    }
+
+    func cancelPreview() {
+        pending = nil
+        runningPreview = nil
+        previewToken = UUID()
+        previewTask?.cancel()
+        previewStatus = nil
+        previewFraction = nil
+    }
+
+    func requestPreview() {
+        guard let item = selected, item.receipt == nil else { return }
+        cancelPreview()
+        enqueuePreview(for: item, take: comparison.map { $0.baseline == nil ? .baseline : .candidate })
+        tryPendingPreview()
+    }
+
+    private func enqueuePreview(for recording: Recording, take: ComparisonTake?) {
+        var item = recording
+        guard let identity = item.inspection?.identity,
+              let stream = item.stream else { return }
+        if let comparison {
+            item.recipe = take == .baseline ? comparison.baselineRecipe : comparison.recipe
+        }
+        guard item.recipe.isEnabled else { return }
+        let key = PreviewKey(engine: worker.engine, source: identity, stream: stream, passage: passage,
+                             recipe: item.recipe, reference: item.balanceReference,
+                             listeningRate: take == .candidate ? comparison?.baseline?.processed.rate : nil)
+        pending = PreviewRequest(key: key, recording: item, comparisonTake: take)
+    }
+
+    private func tryPendingPreview() {
+        guard !isQuitting, previewTask == nil, let next = pending,
+              next.recording.id == selected?.id else { return }
+        if next.comparisonTake == .candidate, let comparison, let baseline = comparison.baseline,
+           comparison.recipe == comparison.baselineRecipe {
+            pending = nil
+            previewStatus = nil
+            completePreview(baseline, for: next)
+            return
+        }
+        if let cached = cache.last(where: { $0.0 == next.key })?.1,
+           FileManager.default.fileExists(atPath: cached.processed.path),
+           FileManager.default.fileExists(atPath: cached.original.path) {
+            pending = nil
+            previewStatus = nil
+            completePreview(cached, for: next)
+            tryPendingPreview()
+            return
+        }
+        let exporting = queue.recordings.first { $0.id == active }
+        if (pressure != .normal || (exporting.map { conflicts($0, next.recording) } ?? false)
+            || (active != nil && (retryPreviewAt ?? .distantPast) > Date())) {
+            previewStatus = "Waiting for resources"
+            return
+        }
+        guard worker.isConfigured else {
+            listeningIssue = WorkerError.configuration.localizedDescription
+            pending = nil
+            previewStatus = nil
+            return
+        }
+        pending = nil
+        let token = UUID()
+        previewToken = token
+        runningPreview = next
+        previewStatus = "Preparing preview"
+        previewFraction = nil
+        listeningIssue = nil
+        let client = worker
+        previewTask = Task { [self] in
+            var directory: URL?
+            defer {
+                previewTask = nil
+                runningPreview = nil
+                if previewToken == token { previewStatus = nil; previewFraction = nil }
+                if let directory, earlyDirectory != directory, !cache.contains(where: { $0.1.directory == directory }) {
+                    try? FileManager.default.removeItem(at: directory)
+                }
+                tryPendingPreview()
+            }
+            do {
+                let root = try newCacheDirectory()
+                directory = root
+                var request = WorkerRequest(.preview, recording: next.recording)
+                request.passage = next.key.passage
+                request.cache = root.path
+                request.rate = next.key.listeningRate
+                let prepared = PreviewEvents()
+                let final = try await client.run(request) { [weak self] event in
+                    prepared.append(event)
+                    Task { @MainActor in
+                        guard let self, self.previewToken == token else { return }
+                        if event.event == .progress {
+                            self.previewStatus = event.message
+                            self.previewFraction = event.fraction
+                        }
+                        if event.event == .original, let take = event.take {
+                            self.presentEarlyOriginal(take, directory: root)
+                        }
+                    }
+                }
+                guard previewToken == token else { return }
+                guard var original = prepared.original, let candidate = prepared.candidate else {
+                    throw WorkerError.protocolViolation
+                }
+                original.loudness = final.originalLoudness
+                let trial = Trial(original: original, processed: candidate, stages: final.stages,
+                                  directory: root, recipe: next.key.recipe)
+                cache.removeAll { $0.0 == next.key }
+                cache.append((next.key, trial))
+                if (cache.count > 3), let index = cache.firstIndex(where: {
+                    $0.1.directory != pinned?.directory && $0.1.directory != comparison?.baseline?.directory
+                        && $0.1.directory != comparison?.candidate?.directory && $0.1.directory != root
+                }) {
+                    let old = cache.remove(at: index)
+                    try? FileManager.default.removeItem(at: old.1.directory)
+                }
+                completePreview(trial, for: next)
+            } catch is CancellationError {
+                // If Original became ready, its decoded buffer stays available.
+            } catch {
+                if previewToken == token { listeningIssue = error.localizedDescription }
+            }
+        }
+    }
+
+    private func presentEarlyOriginal(_ take: AudioTake, directory: URL) {
+        guard comparison == nil, !player.ready, listenTask == nil, earlyReader == nil else { return }
+        let early = PlaybackBlock(original: take, candidate: nil, aligned: false, issue: nil)
+        earlyDirectory = directory
+        block = early
+        earlyReader = Task {
+            defer { earlyReader = nil }
+            try? await player.load(early, at: take.start.seconds, chosenSide: .original, match: false,
+                                   autoplay: false, loop: shouldLoop(at: take.start.seconds))
+        }
+    }
+
+    private func releaseEarlyOriginal() {
+        earlyReader?.cancel()
+        guard let directory = earlyDirectory else { return }
+        earlyDirectory = nil
+        let reader = earlyReader
+        let writer = previewTask
+        Task {
+            await reader?.value
+            await writer?.value
+            if !cache.contains(where: { $0.1.directory == directory }) {
+                try? FileManager.default.removeItem(at: directory)
+            }
+        }
+    }
+
+    private func completePreview(_ trial: Trial, for request: PreviewRequest) {
+        switch request.comparisonTake {
+        case .baseline:
+            guard comparison != nil else { return }
+            comparison?.baseline = trial
+            presentComparison()
+            enqueuePreview(for: request.recording, take: .candidate)
+        case .candidate:
+            guard comparison?.baseline != nil else { return }
+            comparison?.candidate = trial
+            presentComparison()
+        case nil:
+            show(trial)
+        }
+    }
+
+    private func show(_ trial: Trial) {
+        pinned = trial
+        previewStages = trial.stages
+        let aligned = trial.original.start == trial.processed.start &&
+            trial.original.frames == trial.processed.frames && trial.original.rate == trial.processed.rate
+        let next = PlaybackBlock(original: trial.original, candidate: trial.processed, aligned: aligned, issue: nil)
+        present(next)
+    }
+
+    func beginComparison() {
+        guard let pinned, let selected, selected.receipt == nil, selected.attempt == nil,
+              !frozen.contains(selected.id), comparison == nil, !isPreviewOutdated else { return }
+        cancelPreview()
+        comparison = Comparison(baselineRecipe: selected.recipe, previousSide: player.side,
+                                recipe: selected.recipe, baseline: pinned)
+        self.pinned = nil
+        desiredSide = .original
+        presentComparison()
+    }
+
+    func setComparisonRecipe(_ recipe: Recipe) {
+        guard let comparison, comparison.recipe != recipe else { return }
+        let hadCandidate = comparison.candidate != nil
+        self.comparison?.recipe = recipe
+        self.comparison?.candidate = nil
+        if comparison.baseline != nil {
+            cancelPreview()
+            if hadCandidate {
+                desiredSide = .original
+                presentComparison()
+            }
+        }
+    }
+
+    func applyComparison() {
+        guard canApplyComparison, let id = queue.selected, let comparison, let trial = comparison.candidate else { return }
+        self.comparison = nil
+        cancelPreview()
+        edit(id) { $0.recipe = comparison.recipe; $0.exportIssue = nil }
+        desiredSide = .candidate
+        show(trial)
+    }
+
+    func cancelComparison() {
+        guard let comparison else { return }
+        self.comparison = nil
+        cancelPreview()
+        if let baseline = comparison.baseline {
+            desiredSide = comparison.previousSide
+            show(baseline)
+        }
+    }
+
+    private func presentComparison() {
+        guard let comparison, let baseline = comparison.baseline else { return }
+        let base = baseline.processed
+        let other = comparison.candidate?.processed
+        let aligned = other.map {
+            $0.rate == base.rate && abs($0.frames - base.frames) <= 2 &&
+                abs($0.start.seconds - base.start.seconds) <= 1 / Double(base.rate)
+        } ?? false
+        let next = PlaybackBlock(original: base, candidate: other, aligned: aligned,
+                                 issue: other != nil && !aligned ? "These two previews have different audio grids." : nil)
+        present(next)
+    }
+
+    private func present(_ next: PlaybackBlock) {
+        guard let range = next.previewRange(for: desiredSide) else { return }
+        releaseEarlyOriginal()
+        isPrefetching = false
+        let time = (range.start..<(range.start + range.duration)).contains(player.position) ? player.position : range.start
+        block = next
+        listeningIssue = next.issue
+        loadPreview(next, at: time, play: playbackRequested)
+    }
+
+    func chooseSide(_ side: ListeningSide) {
+        desiredSide = side
+        if player.canSwitch {
+            player.select(side)
+        } else if selected?.receipt != nil && !isAuditioningPreview {
+            useSingleSide = side
+            seek(player.position, play: player.isPlaying, preservePassage: true)
+        } else if let block {
+            present(block)
+        }
+    }
+
+    func seekPreview(to elapsed: Double) {
+        guard elapsed.isFinite, let range = previewPlaybackRange, let block else { return }
+        loadPreview(block, at: range.seekTime(at: elapsed), play: playbackRequested)
+    }
+
+    func changeLoop(_ enabled: Bool) {
+        loop = enabled
+        if let range = previewPlaybackRange {
+            seekPreview(to: enabled ? 0 : range.elapsed(at: player.position))
+        } else {
+            seek(enabled ? passage.start.seconds : player.position, play: playbackRequested, preservePassage: true)
+        }
+    }
+
+    func locateTake(_ side: ListeningSide) {
+        guard let item = selected, let url = FilePanels.locate() else { return }
+        relink(item, to: url, finished: side == .candidate)
+    }
+
+    func retryPair() {
+        useSingleSide = nil
+        seek(player.position, play: player.isPlaying, preservePassage: true)
+    }
+
+    func listenToFinished() {
+        let playing = player.isPlaying
+        let position = player.ready ? player.position : passage.start.seconds
+        cancelPreview()
+        comparison = nil
+        clearListening()
+        seek(position, play: playing, preservePassage: true)
+    }
+
+    func changeMatch() {
+        if let block, pinned != nil || comparison?.baseline != nil {
+            present(block)
+        } else if selected?.receipt != nil, player.ready {
+            seek(player.position, play: player.isPlaying, preservePassage: true)
+        }
+    }
+
+    func togglePlay() {
+        if let pendingPreviewSeekPlay {
+            self.pendingPreviewSeekPlay = !pendingPreviewSeekPlay
+            return
+        }
+        if player.isPlaying { player.pause(); return }
+        do {
+            if player.ready && player.position + 0.005 < player.bufferedEnd.seconds {
+                try player.play()
+            } else if let range = previewPlaybackRange, let block {
+                loadPreview(block, at: range.start, play: true)
+            } else {
+                let at = player.position + 0.005 >= duration ? passage.start.seconds : player.position
+                seek(at, play: true, preservePassage: true)
+            }
+        } catch {
+            listeningIssue = error.localizedDescription
+        }
+    }
+
+    func seek(_ time: Double, play: Bool = false, preservePassage: Bool = false) {
+        guard !isQuitting, let item = selected, item.track != nil, duration > 0 else { return }
+        let target = min(max(0, time), max(0, duration - 0.05))
+        if !preservePassage {
+            changePassage(item.id, to: Passage(start: target, duration: passage.duration.seconds))
+        }
+        if let block, let range = previewPlaybackRange {
+            loadPreview(block, at: range.seekTime(at: target - range.start), play: play)
+            return
+        }
+        clearListening(resetSide: false)
+        player.stop(position: target)
+        readBlock(item, start: MediaTime(seconds: target), append: false, play: play)
+    }
+
+    private func loadPreview(_ block: PlaybackBlock, at time: Double, play: Bool) {
+        let token = UUID()
+        listenToken = token
+        listenTask?.cancel()
+        pendingPreviewSeekPlay = play
+        listenTask = Task {
+            defer {
+                if listenToken == token {
+                    listenTask = nil
+                    pendingPreviewSeekPlay = nil
+                }
+            }
+            do {
+                let atStart = abs(time - (previewPlaybackRange?.start ?? passage.start.seconds)) < 0.002
+                try await player.load(block, at: time, chosenSide: desiredSide, match: matchLevels,
+                                      autoplay: false, loop: loop && atStart)
+                if listenToken == token, pendingPreviewSeekPlay == true { try player.play() }
+            } catch is CancellationError {
+            } catch {
+                if listenToken == token { listeningIssue = error.localizedDescription }
+            }
+        }
+    }
+
+    private func clearListening(resetSide: Bool = true) {
+        releaseEarlyOriginal()
+        listenToken = UUID()
+        listenTask?.cancel()
+        listenTask = nil
+        pendingPreviewSeekPlay = nil
+        player.stop()
+        pinned = nil
+        block = nil
+        previewStages = nil
+        loading = false
+        isPrefetching = false
+        listeningIssue = nil
+        prefetchFailed = false
+        if resetSide {
+            desiredSide = .original
+            useSingleSide = nil
+            finishedPlaybackFallback = nil
+        }
+    }
+
+    private func newCacheDirectory() throws -> URL {
+        let destination = auditionRoot.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        return destination
+    }
+
+    private func shouldLoop(at start: Double) -> Bool {
+        loop && abs(start - passage.start.seconds) < 0.002
+    }
+
+    private func readBlock(_ item: Recording, start: MediaTime, append: Bool, play: Bool) {
+        guard listenTask == nil else { return }
+        let end = loop ? min(duration, passage.start.seconds + passage.duration.seconds) : duration
+        let looping = !append && shouldLoop(at: start.seconds)
+        let length = min(end - start.seconds, looping ? 120 : 12)
+        guard length > 0.005 else { return }
+        let token = listenToken
+        let client = worker
+        // Continuation blocks follow the currently loaded take when a finished pair couldn't align.
+        let singleSide = useSingleSide ?? (append && finishedPlaybackFallback != nil ? player.side : nil)
+        loading = !append
+        isPrefetching = append
+        listenTask = Task {
+            var directory: URL?
+            defer {
+                if let directory { try? FileManager.default.removeItem(at: directory) }
+                if listenToken == token {
+                    listenTask = nil
+                    loading = false
+                    isPrefetching = false
+                }
+            }
+            do {
+                let root = try newCacheDirectory()
+                directory = root
+                var request = WorkerRequest(.listen, recording: item)
+                request.cache = root.path
+                request.passage = Passage(start: start, duration: length)
+                request.receipt = item.receipt
+                request.measure = !append && item.receipt != nil
+                if let singleSide { request.side = singleSide == .original ? "original" : "finished" }
+                let events = PreviewEvents()
+                let outcome = try await client.run(request) { events.append($0) }
+                guard listenToken == token else { return }
+                let next = PlaybackBlock(original: outcome.original ?? events.original,
+                                         candidate: outcome.candidate, aligned: outcome.aligned == true,
+                                         issue: outcome.originalIssue ?? outcome.finishedIssue)
+                if append {
+                    try await player.append(next)
+                } else {
+                    if item.receipt != nil, singleSide == nil {
+                        updateFinishedPlayback(for: item, original: next.original != nil,
+                                               finished: next.candidate != nil, aligned: next.canSwitch)
+                    }
+                    let detail = next.canSwitch || next.original == nil || next.candidate == nil ? next.issue :
+                        "Unable to verify alignment. Either file can still play on its own."
+                    listeningIssue = detail
+                    // Only descriptors for previews are reusable. Worker blocks are consumed and then reclaimed.
+                    block = next
+                    try await player.load(next, at: start.seconds, chosenSide: desiredSide, match: matchLevels,
+                                          autoplay: play, loop: looping)
+                }
+            } catch is CancellationError {
+            } catch {
+                if listenToken == token {
+                    listeningIssue = error.localizedDescription
+                    prefetchFailed = append
+                    if item.receipt != nil && !append {
+                        if let singleSide, finishedPlaybackFallback != nil {
+                            finishedPlaybackFallback?.takes.remove(singleSide)
+                            if missingTake(singleSide, in: item) {
+                                finishedPlaybackFallback?.takesToLocate.insert(singleSide)
+                            }
+                        } else {
+                            updateFinishedPlayback(for: item, original: false, finished: false, aligned: false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func updateFinishedPlayback(for item: Recording, original: Bool, finished: Bool, aligned: Bool) {
+        guard !aligned else { finishedPlaybackFallback = nil; return }
+        var takes = Set<ListeningSide>()
+        var toLocate = Set<ListeningSide>()
+        for (side, isAvailable) in [(ListeningSide.original, original), (.candidate, finished)] {
+            if isAvailable { takes.insert(side) }
+            else if missingTake(side, in: item) { toLocate.insert(side) }
+        }
+        finishedPlaybackFallback = FinishedPlaybackFallback(takes: takes, takesToLocate: toLocate)
+    }
+
+    private func missingTake(_ side: ListeningSide, in item: Recording) -> Bool {
+        guard let path = side == .original ? item.path : item.receipt?.path else { return true }
+        return !FileManager.default.fileExists(atPath: path)
+    }
+
+    private func tick() {
+        guard !isQuitting else { return }
+        if pending != nil { tryPendingPreview() }
+        player.tick()
+        guard player.isPlaying, let item = selected else { return }
+        if player.isLooping { return }
+        let position = player.position
+        let limit = min(duration, loop ? passage.start.seconds + passage.duration.seconds : duration)
+        let end = player.bufferedEnd.seconds
+        if let range = previewPlaybackRange {
+            if position >= end - 0.01 {
+                if loop, let block { loadPreview(block, at: range.start, play: true) }
+                else { player.pause() }
+            }
+            return
+        }
+        if loop && position >= limit - 0.015 {
+            seek(passage.start.seconds, play: true, preservePassage: true)
+            return
+        }
+        if end - position < 6 && limit - end > 0.01 && !isPrefetching && !prefetchFailed {
+            readBlock(item, start: player.bufferedEnd, append: true, play: true)
+        }
+        if position >= end - 0.003 && (limit - end < 0.01 || prefetchFailed) {
+            player.pause()
+        }
+    }
+}
+
+private final class PreviewEvents: @unchecked Sendable {
+    private let lock = NSLock()
+    private var first: AudioTake?
+    private var second: AudioTake?
+    var original: AudioTake? { lock.withLock { first } }
+    var candidate: AudioTake? { lock.withLock { second } }
+
+    func append(_ event: WorkerEvent) {
+        guard let take = event.take else { return }
+        lock.withLock {
+            if event.event == .original { first = take }
+            if event.event == .preview { second = take }
+        }
+    }
+}

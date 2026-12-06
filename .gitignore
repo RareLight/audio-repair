@@ -12,6 +12,9 @@ __pycache__/
 .coverage.*
 htmlcov/
 .venv/
+/macOS/.build/
+/macOS/.swiftpm/
+xcuserdata/
 
 # macOS and local Apollo artifacts
 *.DS_Store

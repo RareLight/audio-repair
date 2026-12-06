@@ -17,6 +17,7 @@ class BalanceCurve:
     correction_db: np.ndarray  # Positive cuts the left channel. Negative cuts the right.
     fixed_db: float
     reference_used: bool
+    available: bool = True
 
     def peak(self, start: int, frames: int) -> float:
         end = start + frames - 1
@@ -150,13 +151,15 @@ def estimate_balance(
     # Carry sustained evidence across the half-window at each file boundary.
     positions = np.r_[0, centers, frames]
     correction = np.clip(fixed + np.r_[initial, movement, final], -MAX_CUT_DB, MAX_CUT_DB)
-    return BalanceCurve(positions, correction, float(np.clip(fixed, -MAX_CUT_DB, MAX_CUT_DB)), reference_used)
+    available = reference_used or bool(np.isfinite(residual).any())
+    return BalanceCurve(positions, correction, float(np.clip(fixed, -MAX_CUT_DB, MAX_CUT_DB)),
+                        reference_used, available)
 
 
-def render_balance(source_path: Path, output_path: Path, curve: BalanceCurve) -> None:
+def render_balance(source_path: Path, output_path: Path, curve: BalanceCurve, *, format: str = "WAV") -> None:
     with sf.SoundFile(str(source_path)) as source, sf.SoundFile(
         str(output_path), "x", samplerate=source.samplerate, channels=source.channels,
-        format="WAV", subtype="FLOAT",
+        format=format, subtype="FLOAT",
     ) as output:
         offset = 0
         for audio in source.blocks(blocksize=65536, dtype="float32", always_2d=True):

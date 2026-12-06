@@ -10,6 +10,14 @@ can also tailor the tonal balance of audience recordings. Start with the
 Use [stereo balance](docs/AUDIO_REPAIR.md#correct-stereo-balance) to reduce
 sustained left/right shifts in audience recordings.
 
+The [native macOS development app](docs/MACOS_APP_TESTING.md) opens in Xcode.
+It adds a persistent whole-show queue and audio-only Original/Preview and
+Original/Finished listening. The **AudioRepair** Xcode scheme
+uses a Swift worker for media handling, Balance, Auto EQ, and delivery.
+Restore uses a locally prepared Core ML Apollo model, and Stem Balance
+uses locally prepared Swift/MLX Demucs assets. The Python CLI and reference
+tests are available separately.
+
 ```sh
 audio-repair recording.mp4 --sample-video --start 00:02:15
 audio-repair *.mp4

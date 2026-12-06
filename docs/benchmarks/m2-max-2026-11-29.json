@@ -1,0 +1,312 @@
+{
+  "host": "Apple M2 Max, 32 GiB, 12 CPU cores",
+  "os": "macOS 27.2.1 (26B131)",
+  "revision": "224c6b1",
+  "units": "Wall times in seconds; footprints, RSS, output and scratch sizes in bytes; pressure levels 1 normal, 2 warning.",
+  "short_trials": [
+    {
+      "jobs": [
+        {
+          "name": "solo-export1",
+          "secs": 47.296,
+          "rss": 571113472,
+          "footprint": 9052358216,
+          "scratch": 67688123
+        }
+      ],
+      "combined_sampled_footprint": 9052358216
+    },
+    {
+      "jobs": [
+        {
+          "name": "paired1",
+          "secs": 62.599,
+          "rss": 587218944,
+          "footprint": 7187973800,
+          "scratch": 67688123
+        },
+        {
+          "name": "paired1-preview",
+          "secs": 30.236,
+          "rss": 452116480,
+          "footprint": 6844499288,
+          "scratch": 33163468
+        }
+      ],
+      "combined_sampled_footprint": 13783796736
+    },
+    {
+      "jobs": [
+        {
+          "name": "solo-preview1",
+          "secs": 15.163,
+          "rss": 502267904,
+          "footprint": 8942618160,
+          "scratch": 33163468
+        }
+      ],
+      "combined_sampled_footprint": 8942618160
+    },
+    {
+      "jobs": [
+        {
+          "name": "paired2",
+          "secs": 63.556,
+          "rss": 602095616,
+          "footprint": 6971754080,
+          "scratch": 67688123
+        },
+        {
+          "name": "paired2-preview",
+          "secs": 29.787,
+          "rss": 469483520,
+          "footprint": 7913637400,
+          "scratch": 33163468
+        }
+      ],
+      "combined_sampled_footprint": 14867483768
+    },
+    {
+      "jobs": [
+        {
+          "name": "solo-export2",
+          "secs": 49.455,
+          "rss": 674250752,
+          "footprint": 9003452048,
+          "scratch": 67688123
+        }
+      ],
+      "combined_sampled_footprint": 9003452048
+    },
+    {
+      "jobs": [
+        {
+          "name": "solo-preview2",
+          "secs": 15.121,
+          "rss": 508690432,
+          "footprint": 6847645208,
+          "scratch": 33163468
+        }
+      ],
+      "combined_sampled_footprint": 6847645208
+    }
+  ],
+  "cpu_media_trials": [
+    {
+      "type": "balance-DSP",
+      "rate": 96000,
+      "seconds": 180,
+      "frames": 17280000,
+      "analysis": 3.0327187919756398,
+      "render": 0.3260818750131875,
+      "measured_db": [
+        2.5896,
+        0.0,
+        2.5896,
+        0.0,
+        2.5896,
+        0.0
+      ],
+      "rss": 295469056
+    },
+    {
+      "type": "balance-DSP",
+      "rate": 48000,
+      "seconds": 7200,
+      "frames": 345600000,
+      "analysis": 47.541272458969615,
+      "render": 6.316724166972563,
+      "measured_db": [
+        2.5896,
+        0.0,
+        2.5896,
+        0.0,
+        2.5896,
+        0.0
+      ],
+      "rss": 310493184
+    },
+    {
+      "type": "rf64",
+      "frames": 691200000,
+      "bytes": 5529600104,
+      "write": 1.163618707912974,
+      "guard": "Decoded audio exceeds the classic WAV size limit; use --sample"
+    },
+    {
+      "type": "encode",
+      "frames": 691200000,
+      "flac_bytes": 673297593,
+      "mkv_bytes": 674016516,
+      "encode_seconds": 26.12675987498369
+    },
+    {
+      "type": "seek",
+      "kind": "flac",
+      "at": 15,
+      "repeat": 1,
+      "both_first": 0.0754536660388112,
+      "both_full": 0.10543583310209215,
+      "max_error": 1.189691829495132e-07
+    },
+    {
+      "type": "seek",
+      "kind": "flac",
+      "at": 15,
+      "repeat": 2,
+      "both_first": 0.0790083750616759,
+      "both_full": 0.10950145800597966,
+      "max_error": 1.189691829495132e-07
+    },
+    {
+      "type": "seek",
+      "kind": "flac",
+      "at": 3600,
+      "repeat": 1,
+      "both_first": 0.07752783305477351,
+      "both_full": 0.10661749995779246,
+      "max_error": 1.1897344620592776e-07
+    },
+    {
+      "type": "seek",
+      "kind": "flac",
+      "at": 3600,
+      "repeat": 2,
+      "both_first": 0.07470504101365805,
+      "both_full": 0.10301208298187703,
+      "max_error": 1.1897344620592776e-07
+    },
+    {
+      "type": "seek",
+      "kind": "flac",
+      "at": 7150,
+      "repeat": 1,
+      "both_first": 0.07609033293556422,
+      "both_full": 0.10315912496298552,
+      "max_error": 1.1897344620592776e-07
+    },
+    {
+      "type": "seek",
+      "kind": "flac",
+      "at": 7150,
+      "repeat": 2,
+      "both_first": 0.0759451249614358,
+      "both_full": 0.10342099994886667,
+      "max_error": 1.1897344620592776e-07
+    },
+    {
+      "type": "seek",
+      "kind": "mkv",
+      "at": 15,
+      "repeat": 1,
+      "both_first": 0.08335858304053545,
+      "both_full": 0.11015787499491125,
+      "max_error": 1.189691829495132e-07
+    },
+    {
+      "type": "seek",
+      "kind": "mkv",
+      "at": 15,
+      "repeat": 2,
+      "both_first": 0.07906179199926555,
+      "both_full": 0.10689275001641363,
+      "max_error": 1.189691829495132e-07
+    },
+    {
+      "type": "seek",
+      "kind": "mkv",
+      "at": 3600,
+      "repeat": 1,
+      "both_first": 0.10162804194260389,
+      "both_full": 0.12044324993621558,
+      "max_error": 1.1897344620592776e-07
+    },
+    {
+      "type": "seek",
+      "kind": "mkv",
+      "at": 3600,
+      "repeat": 2,
+      "both_first": 0.10182833299040794,
+      "both_full": 0.1210337079828605,
+      "max_error": 1.1897344620592776e-07
+    },
+    {
+      "type": "seek",
+      "kind": "mkv",
+      "at": 7150,
+      "repeat": 1,
+      "both_first": 0.11633245798293501,
+      "both_full": 0.1349717079428956,
+      "max_error": 1.1897344620592776e-07
+    },
+    {
+      "type": "seek",
+      "kind": "mkv",
+      "at": 7150,
+      "repeat": 2,
+      "both_first": 0.11658862500917166,
+      "both_full": 0.13556562503799796,
+      "max_error": 1.1897344620592776e-07
+    }
+  ],
+  "whole_show": {
+    "code": 0,
+    "duration": 3459.7784981670557,
+    "peak": 14226250976,
+    "scratch": 4060429404,
+    "initial_pressure": "1",
+    "pressure_levels": [
+      "1",
+      "2"
+    ],
+    "initial_swap": "total = 5120.00M  used = 3597.06M  free = 1522.94M  (encrypted)",
+    "final_swap": "total = 5120.00M  used = 4066.19M  free = 1053.81M  (encrypted)",
+    "interrupted": null,
+    "source_match": true,
+    "chunks": 1440,
+    "total_chunks": 1440,
+    "output_bytes": 1520269316,
+    "frames": 317520000,
+    "peak_sample": 0.9873045682907104,
+    "rate": 44100,
+    "channels": 2,
+    "format": "PCM_24"
+  },
+  "recheck": [
+    {
+      "time": "2026-11-29 11:44:29 CST",
+      "pressure": "1",
+      "swap": "total = 5120.00M  used = 3389.06M  free = 1730.94M  (encrypted)",
+      "rss": 666583040,
+      "footprint": 13232904144
+    },
+    {
+      "time": "2026-11-29 11:44:34 CST",
+      "pressure": "1",
+      "swap": "total = 5120.00M  used = 3389.06M  free = 1730.94M  (encrypted)",
+      "rss": 675872768,
+      "footprint": 13232625616
+    },
+    {
+      "time": "2026-11-29 11:44:39 CST",
+      "pressure": "1",
+      "swap": "total = 5120.00M  used = 3389.06M  free = 1730.94M  (encrypted)",
+      "rss": 684851200,
+      "footprint": 13195007952
+    }
+  ],
+  "preview_during_whole_show": {
+    "elapsed": 6.924519125022925,
+    "code": 130,
+    "combined_sampled_footprint": 21042634288,
+    "preview_sampled_footprint": 7834732080,
+    "pressure": [
+      "1",
+      "2"
+    ],
+    "swap_before": "total = 5120.00M  used = 3389.06M  free = 1730.94M  (encrypted)",
+    "swap_after": "total = 5120.00M  used = 4160.62M  free = 959.38M  (encrypted)",
+    "preview_cancelled_on_pressure": "2",
+    "export_still_running": true
+  }
+}

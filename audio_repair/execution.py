@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
@@ -15,7 +16,7 @@ import soundfile as sf
 from .balance import estimate_balance, render_balance
 from .deessing import deess
 from .equalization import EqBand, analyze
-from .media import RepairError, probe
+from .media import RepairError, Stream, probe
 from .planner import (
     CONTEXT_SECONDS, FLAC_PICTURE_BLOCK_LIMIT, MAX_ATTENUATION_DB, SAMPLE_RATE, DefaultOutput, Plan,
 )
@@ -42,6 +43,7 @@ class RunResult:
     balance_fixed_db: float = 0.0
     balance_peak_db: float = 0.0
     balance_reference_used: bool = False
+    balance_available: bool = False
 
 
 def _tool(args: list[str]) -> subprocess.CompletedProcess:
@@ -103,7 +105,7 @@ def _check_actual_resources(plan: Plan, frames: int, *, sample_video_bytes: int 
             f"physical memory {physical} bytes; use --sample"
         )
     copies = 4 if plan.sample_picture is not None else 3 if plan.sample is not None or plan.video else 2
-    copies += int(plan.auto_eq) + int(plan.auto_eq and not plan.auto_eq_only) + plan.balance_scratch_copies
+    copies += 2 * int(plan.auto_eq) + plan.balance_scratch_copies
     remaining = copies * pcm_bytes + 64 * 2**20 + plan.balance_reference_bytes
     remaining += len(plan.artwork) * FLAC_PICTURE_BLOCK_LIMIT
     if plan.video:
@@ -119,11 +121,16 @@ def _check_actual_resources(plan: Plan, frames: int, *, sample_video_bytes: int 
         )
 
 
-def publish(staged: Path, output: Path, *, default_output: DefaultOutput | None = None) -> Path:
+def publish(
+    staged: Path, output: Path, *, default_output: DefaultOutput | None = None,
+    before_attempt: Callable[[Path], None] | None = None,
+) -> Path:
     try:
         with staged.open("rb") as source:
             os.fsync(source.fileno())
         while True:
+            if before_attempt is not None:
+                before_attempt(output)
             try:
                 os.link(staged, output)
             except FileExistsError:
@@ -147,11 +154,12 @@ def _info(path: Path):
 
 def _check_shape(
     path: Path, channels: int, *, sample_rate: int = SAMPLE_RATE, expected_frames: int | None = None,
+    large_files: bool = False,
 ) -> int:
     info = _info(path)
     if info.samplerate != sample_rate or info.channels != channels:
         raise RepairError(f"Audio shape mismatch in {path}: expected {sample_rate} Hz and {channels} channels")
-    if info.frames * channels * 4 + 4096 >= MAX_WAV_BYTES:
+    if not large_files and info.frames * channels * 4 + 4096 >= MAX_WAV_BYTES:
         raise RepairError("Decoded audio exceeds the classic WAV size limit; use --sample")
     if expected_frames is not None and info.frames != expected_frames:
         raise RepairError(f"Audio frame count mismatch in {path}: expected {expected_frames}, got {info.frames}")
@@ -175,7 +183,9 @@ def _scan(path: Path, frames: int) -> tuple[float, float]:
     return minimum, maximum
 
 
-def _decode_wav(command: list[str], output: Path) -> subprocess.CompletedProcess:
+def _decode_wav(command: list[str], output: Path, *, large_files: bool = False) -> subprocess.CompletedProcess:
+    if large_files:
+        return _tool([*command, "-c:a", "pcm_f32le", "-f", "wav", "-rf64", "auto", str(output)])
     result = _tool([*command, "-c:a", "pcm_f32le", "-f", "wav",
                     "-fs", str(DECODE_WAV_LIMIT), str(output)])
     # FFmpeg can stop at -fs and return success with a readable, truncated WAV.
@@ -209,7 +219,7 @@ def _decode_full(plan: Plan, scratch: Path, source_span: AudioSpan | None = None
     if source_span is not None and source_span.discard_tail:
         command.extend(["-af", f"atrim=end_sample={source_span.frames}"])
     command.extend(["-ar", str(plan.sample_rate)])
-    _decode_wav(command, decoded)
+    _decode_wav(command, decoded, large_files=plan.large_files)
     return decoded
 
 
@@ -243,6 +253,7 @@ def _seek_seconds(value: Fraction) -> str:
 
 def prepare_sample(
     plan: Plan, scratch: Path, *, filename: str = "sample-context.wav",
+    native_track: Stream | None = None,
 ) -> tuple[Path, int, int, tuple[Fraction, Fraction]]:
     request = plan.sample
     if request is None:
@@ -274,7 +285,7 @@ def prepare_sample(
             f"atrim=start_pts={trim_start}:end_pts={end + context},"
             "ashowinfo,asetpts=PTS-STARTPTS"
         )
-    track = plan.primary
+    track = native_track or plan.primary
     if (track.codec == "aac" and "mp4" in plan.media.format_name.split(",")
             and track.start is not None and track.duration is not None and track.sample_rate):
         # The decoder may return padding past the end of the presented track.
@@ -361,10 +372,13 @@ def _encode(plan: Plan, source: Path, staged: Path, gain: float, frames: int) ->
         subtype = "PCM_24"
     else:
         command.extend(["-c:a", "pcm_f32le", "-f", "wav"])
+        if plan.large_files:
+            command.extend(["-rf64", "auto"])
         subtype = "FLOAT"
     command.append(str(staged))
     _tool(command)
-    _check_shape(staged, plan.primary.channels, sample_rate=plan.sample_rate, expected_frames=frames)
+    _check_shape(staged, plan.primary.channels, sample_rate=plan.sample_rate, expected_frames=frames,
+                 large_files=plan.large_files)
     if _info(staged).subtype != subtype:
         raise RepairError(f"Unexpected encoded audio subtype in {staged}; expected {subtype}")
     if plan.artwork:
@@ -378,21 +392,30 @@ def execute(
     progress: Callable[[str], None] | None = None,
     chunk_progress: Callable[[int, int], None] | None = None,
     verbose: bool = False,
+    workspace: Path | None = None,
+    source_span: AudioSpan | None = None,
+    on_original: Callable[[Path, tuple[Fraction, Fraction]], None] | None = None,
+    on_preview: Callable[[Path, tuple[Fraction, Fraction]], None] | None = None,
+    publisher: Callable[[Path, RunResult], Path] | None = None,
 ) -> RunResult:
     check_resources(plan)
     rate = plan.sample_rate
     notify = progress or (lambda message: None)
     try:
-        with tempfile.TemporaryDirectory(prefix=".audio-repair-", dir=plan.output.parent) as directory:
+        context = (nullcontext(workspace) if workspace is not None else
+                   tempfile.TemporaryDirectory(prefix=".audio-repair-", dir=plan.output.parent))
+        with context as directory:
             scratch = Path(directory)
             sample_range = None
-            source_span = None
             sample_clip = None
+            def check(path: Path, expected: int | None = None) -> int:
+                return _check_shape(path, plan.primary.channels, sample_rate=rate,
+                                    expected_frames=expected, large_files=plan.large_files)
             if plan.video:
                 notify("Checking video and audio timing")
                 try:
                     require_aligned_audio_starts(plan.media)
-                    if plan.sample_picture is None:
+                    if plan.sample_picture is None and source_span is None:
                         source_span = audio_span(plan.media, plan.primary, trim_aac_tail=True)
                 except RepairError as exc:
                     detail = str(exc)
@@ -402,7 +425,7 @@ def execute(
             notify("Reading audio")
             if plan.sample is not None:
                 source, keep_start, keep_frames, sample_range = prepare_sample(plan, scratch)
-                frames = _check_shape(source, plan.primary.channels, sample_rate=rate)
+                frames = check(source)
                 if plan.sample_picture is not None:
                     from .video import prepare_video_sample
 
@@ -424,10 +447,14 @@ def execute(
                     if keep_frames <= 0 or abs(Fraction(keep_frames, rate) - (clip_end - clip_start)) > sample_tick:
                         raise RepairError("Video sample has no matching audio range")
                     sample_range = (clip_start - plan.media.start, clip_end - plan.media.start)
+                if on_original is not None:
+                    original = scratch / "original.wav"
+                    _trim(source, original, keep_start, keep_frames)
+                    on_original(original, sample_range)
             else:
                 source = _decode_full(plan, scratch, source_span)
                 keep_start = 0
-                frames = keep_frames = _check_shape(source, plan.primary.channels, sample_rate=rate)
+                frames = keep_frames = check(source)
             if source_span is not None:
                 expected = Fraction(source_span.frames * rate, source_span.rate)
                 if abs(frames - expected) > 1:
@@ -436,7 +463,9 @@ def execute(
                     )
             if frames == 0:
                 raise RepairError("Selected audio contains no samples")
-            if not plan.auto_eq_only and frames < MIN_MODEL_FRAMES:
+            float_format = ("RF64" if plan.large_files and
+                            frames * plan.primary.channels * 4 + 4096 >= MAX_WAV_BYTES else "WAV")
+            if plan.restore and frames < MIN_MODEL_FRAMES:
                 raise RepairError(f"Audio is too short for Apollo: at least {MIN_MODEL_FRAMES} frames are required")
             video_bytes = sample_clip.size if sample_clip is not None else 0
             _check_actual_resources(plan, frames, sample_video_bytes=video_bytes)
@@ -460,7 +489,7 @@ def execute(
                 curve = estimate_balance(source, frames, reference)
                 balance_peak = curve.peak(keep_start, keep_frames)
             repaired, device = source, None
-            if not plan.auto_eq_only:
+            if plan.restore:
                 repaired = scratch / "repaired.wav"
                 if backend is None:
                     from .backend import repair
@@ -471,13 +500,13 @@ def execute(
                     notify("Repairing audio")
                     device = backend(source, repaired, plan.device)
                 notify("Checking repaired audio")
-                _check_shape(repaired, plan.primary.channels, sample_rate=rate, expected_frames=frames)
+                check(repaired, frames)
                 minimum, maximum = _scan(repaired, frames)
             if curve is not None and balance_peak > 0:
                 notify("Applying stereo balance")
                 balanced = scratch / "balanced.wav"
-                render_balance(repaired, balanced, curve)
-                _check_shape(balanced, 2, sample_rate=rate, expected_frames=frames)
+                render_balance(repaired, balanced, curve, format=float_format)
+                check(balanced, frames)
                 minimum, maximum = _scan(balanced, frames)
                 repaired = balanced
             eq_bands = None
@@ -493,15 +522,15 @@ def execute(
                         "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-n",
                         "-protocol_whitelist", "file,pipe", "-i", str(repaired),
                         "-map", "0:a:0", "-af", filters,
-                    ], filtered)
-                    _check_shape(filtered, plan.primary.channels, sample_rate=rate, expected_frames=frames)
+                    ], filtered, large_files=plan.large_files)
+                    check(filtered, frames)
                     minimum, maximum = _scan(filtered, frames)
                     repaired = filtered
                 notify("Checking for sibilance")
                 deessed = scratch / "deessed.wav"
-                deess_events = deess(repaired, deessed, keep_start, keep_frames)
+                deess_events = deess(repaired, deessed, keep_start, keep_frames, format=float_format)
                 if deess_events:
-                    _check_shape(deessed, plan.primary.channels, sample_rate=rate, expected_frames=frames)
+                    check(deessed, frames)
                     minimum, maximum = _scan(deessed, frames)
                     repaired = deessed
             if plan.sample is not None:
@@ -509,6 +538,18 @@ def execute(
                 _trim(repaired, trimmed, keep_start, keep_frames)
                 repaired = trimmed
                 minimum, maximum = _scan(repaired, keep_frames)
+            def outcome(output: Path, gain: float) -> RunResult:
+                return RunResult(
+                    output, device, keep_frames, gain, sample_range, eq_bands, deess_events,
+                    balance_fixed_db=curve.fixed_db if curve is not None else 0.0,
+                    balance_peak_db=balance_peak,
+                    balance_reference_used=curve.reference_used if curve is not None else False,
+                    balance_available=curve.available if curve is not None else False,
+                )
+
+            if on_preview is not None and sample_range is not None:
+                on_preview(repaired, sample_range)
+                return outcome(repaired, 1.0)
             gain = 1.0
             if (plan.video or plan.output.suffix.lower() == ".flac") and (minimum < -1.0 or maximum > FLAC_MAX):
                 gain = 1.0 / max(-minimum, maximum / FLAC_MAX)
@@ -540,13 +581,9 @@ def execute(
                 _encode(plan, repaired, staged, gain, keep_frames)
                 _scan(staged, keep_frames)
             notify("Saving output")
-            output = publish(staged, plan.output, default_output=plan.default_output)
-            return RunResult(
-                output, device, keep_frames, gain, sample_range, eq_bands, deess_events,
-                balance_fixed_db=curve.fixed_db if curve is not None else 0.0,
-                balance_peak_db=balance_peak,
-                balance_reference_used=curve.reference_used if curve is not None else False,
-            )
+            output = (publisher(staged, outcome(staged, gain)) if publisher is not None
+                      else publish(staged, plan.output, default_output=plan.default_output))
+            return outcome(output, gain)
     except RepairError:
         raise
     except (OSError, RuntimeError, ValueError, ImportError) as exc:

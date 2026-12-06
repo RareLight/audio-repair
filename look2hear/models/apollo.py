@@ -122,7 +122,7 @@ class Roformer(nn.Module):
 
         B, _, T = input.shape
 
-        weight = self.weight(self.input_drop(self.input_norm(input))).reshape(B, self.num_head, self.hidden_size*3, T).mT
+        weight = self.weight(self.input_drop(self.input_norm(input))).reshape(B, self.num_head, self.hidden_size*3, T).transpose(-2, -1)
         Q, K, V = torch.split(weight, self.hidden_size, dim=-1)  # B, num_head, T, N
         
         # rotary positional embedding
@@ -130,7 +130,7 @@ class Roformer(nn.Module):
         K_rot = self._add_rotary_sequence(K)
 
         attention_output = F.scaled_dot_product_attention(Q_rot.contiguous(), K_rot.contiguous(), V.contiguous(), dropout_p=self.attention_drop, is_causal=self.causal)  # B, num_head, T, N
-        attention_output = attention_output.mT.reshape(B, -1, T)
+        attention_output = attention_output.transpose(-2, -1).reshape(B, -1, T)
         output = self.output(attention_output) + input
 
         gate, z = self.MLP(output).chunk(2, dim=1)

@@ -258,7 +258,7 @@ On an Apple Silicon Mac with 32 GiB of unified memory, a two-hour stereo
 317,520,000 frames per channel. The process reached 6.84 GiB peak RSS
 with Apollo's production chunk loop and an identity model. The full Apollo
 model was verified separately on a four-second stereo preview on CPU.
-The longest documented run with the real checkpoint on MPS was two minutes.
+On a 32 GiB M2 Max the real checkpoint subsequently completed a two-hour 44.1 kHz stereo Restore export in 57 min 40 s. All 317,520,000 output frames per channel passed readback. Sampled peak worker physical footprint reached 13.25 GiB. [M2 Max validation](M2_MAX_VALIDATION.md)
 
 ## Checkpoint and maintenance
 
