@@ -32,6 +32,26 @@ public struct WorkerClient: Sendable {
         return environment
     }
 
+    public func previewIdentity(for recipe: Recipe) -> String? {
+        let environment = workerEnvironment(inheriting: ProcessInfo.processInfo.environment,
+                                            usesApollo: recipe.restore, usesDemucs: recipe.activeStemBalance != nil)
+        let tools = MediaTool(directory: workspace)
+        let media = ["ffmpeg", "ffprobe"].compactMap { try? tools.toolPath($0) }
+        let binaries = ([nativeExecutable.path] + media).map {
+            PreviewEngineIdentity.Asset(path: $0, identity: try? fileIdentity(URL(fileURLWithPath: $0)))
+        }
+        let restore = recipe.restore ? PreviewEngineIdentity.assets(at: environment[ApolloCoreML.environmentKey], model: .restore) : []
+        let stems = recipe.activeStemBalance != nil
+            ? PreviewEngineIdentity.assets(at: environment[DemucsAssets.environmentKey], model: .stemBalance) : []
+        return try? PreviewCache.key(binaries + restore + stems)
+    }
+
+    public func validatePreviewSource(_ path: String, identity: MediaIdentity) throws {
+        guard try fileIdentity(URL(fileURLWithPath: path)) == identity else {
+            throw WorkerError.failed("The original recording has changed. Import it again to use this version.")
+        }
+    }
+
     public func run(
         _ request: WorkerRequest, events: @escaping @Sendable (WorkerEvent) -> Void = { _ in }
     ) async throws -> WorkerEvent {

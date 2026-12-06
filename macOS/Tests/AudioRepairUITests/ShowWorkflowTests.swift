@@ -155,10 +155,9 @@ final class ShowWorkflowTests: XCTestCase {
         jump.click()
         jump.typeKey("a", modifierFlags: .command)
         jump.typeText("5\r")
-        XCTAssertTrue(app.buttons["Render A and B"].waitForExistence(timeout: 5))
         XCTAssertEqual(String(describing: autoEQ.value ?? ""), "1")
-        XCTAssertFalse(apply.isEnabled)
-        app.buttons["Render A and B"].click()
+        waitUntilEnabled(apply)
+        XCTAssertEqual(jump.value as? String, "0:05")
         let aTake = auditionControl("A, queued settings", in: app, alternative: "A")
         let bTake = auditionControl("B, new settings", in: app, alternative: "B")
         waitUntilEnabled(bTake)
@@ -172,12 +171,62 @@ final class ShowWorkflowTests: XCTestCase {
 
         beginComparison()
         autoEQ.click()
-        app.buttons["Render B"].click()
+        waitUntilEnabled(apply)
         waitUntilEnabled(bTake)
         bTake.click()
         app.buttons["Cancel Comparison"].click()
         XCTAssertEqual(String(describing: autoEQ.value ?? ""), "1")
         waitUntilEnabled(auditionControl("Preview", in: app))
+    }
+
+    @MainActor
+    func testLivePreviewRefreshesAudioAndVisiblePlotsAfterEdits() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let suite = "com.audiorepair.tests.\(UUID())"
+        defer {
+            try? FileManager.default.removeItem(at: folder)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+        let source = folder.appending(path: "Live Preview.wav")
+        try makeSource(source)
+        let app = XCUIApplication()
+        app.launchEnvironment["AUDIO_REPAIR_TEST_DATA"] = folder.appending(path: "State").path
+        app.launchEnvironment["AUDIO_REPAIR_TEST_SOURCE"] = source.path
+        app.launchEnvironment["AUDIO_REPAIR_TEST_PREFERENCES"] = suite
+        app.launch()
+        defer { if app.state != .notRunning { app.terminate() } }
+
+        XCTAssertTrue(app.checkBoxes["Restore"].waitForExistence(timeout: 15))
+        app.checkBoxes["Restore"].click()
+        let balance = app.checkBoxes["Balance"]
+        let autoEQ = app.checkBoxes["Auto EQ"]
+        balance.click()
+        app.buttons["Render Preview"].click()
+        let preview = auditionControl("Preview", in: app)
+        waitUntilEnabled(preview)
+        preview.click()
+        app.disclosureTriangles["Repair Details"].click()
+
+        let plot = app.descendants(matching: .any)["preview-plot-ready"].firstMatch
+        let play = app.buttons["Play"]
+        let pause = app.buttons["Pause"]
+        for (index, mode) in ["Show waveform", "Show spectrogram", "Show timeline slider"].enumerated() {
+            app.buttons[mode].click()
+            if index < 2 { XCTAssertTrue(plot.waitForExistence(timeout: 15)) }
+            if index == 1 { play.click(); XCTAssertTrue(pause.waitForExistence(timeout: 5)) }
+            autoEQ.click()
+            let status = index == 1 ? app.staticTexts["Auto EQ · Off"] :
+                app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@ AND label != %@", "Auto EQ · ", "Auto EQ · Off")).firstMatch
+            XCTAssertTrue(status.waitForExistence(timeout: 15), "The stage report must follow the new recipe automatically.")
+            if index < 2 { XCTAssertTrue(plot.waitForExistence(timeout: 15)) }
+            if index == 1 { XCTAssertTrue(pause.exists); pause.click() }
+        }
+        autoEQ.click()
+        balance.click()
+        XCTAssertTrue(app.staticTexts["Balance · Off"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["Auto EQ · Off"].exists)
+        waitUntilEnabled(preview)
     }
 
     @MainActor

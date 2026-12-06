@@ -3,6 +3,7 @@ import SwiftUI
 
 struct StemGainControls: View {
     @Binding var adjustment: StemBalanceAdjustment?
+    var preview: ((StemBalanceAdjustment?) -> Void)? = nil
     @State private var draft: StemBalanceAdjustment?
     @State private var expanded = false
 
@@ -66,7 +67,10 @@ struct StemGainControls: View {
             var edited = shown
             edited[stem] = Int(value.rounded())
             if draft == nil { commit(edited) }
-            else { draft = edited }
+            else if draft != edited {
+                draft = edited
+                preview?(edited.isNeutral ? nil : edited)
+            }
         })
     }
 
@@ -86,6 +90,6 @@ struct StemGainControls: View {
 
     private func commit(_ gains: StemBalanceAdjustment) {
         let updated = gains.isNeutral ? nil : gains
-        if updated != adjustment { adjustment = updated }
+        adjustment = updated
     }
 }

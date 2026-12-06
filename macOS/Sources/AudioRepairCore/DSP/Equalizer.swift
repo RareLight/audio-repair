@@ -2,27 +2,31 @@ import Foundation
 
 enum Equalizer {
     static func analyze(_ source: PCMSource, in kept: Range<Int64>, strength: RepairStrength = .regular) throws -> [StageResults.Band] {
-        let index = strength.rawValue
-        let cutEvidence = [5, 4, 3, 3, 2.75][index]
-        let cutCap = [1.25, 2, 3, 4, 5][index]
-        let cutSlope = [0.30, 0.40, 0.50, 0.60, 0.70][index]
-        let boostEvidence = [7, 5.5, 4.5, 4.5, 4.5][index]
-        let boostCap = [0.4, 0.7, 1, 1, 1][index]
+        bands(try measurements(source, in: kept), strength: strength)
+    }
+
+    struct Measurements: Codable {
+        let centers: [Double]
+        let active: [[Double]]
+    }
+
+    static func measurements(_ source: PCMSource, in kept: Range<Int64>) throws -> Measurements {
+        let empty = Measurements(centers: [], active: [])
         let rate = source.format.rate
         let size = fftSize(rate: rate, seconds: 0.17)
         let count = min(12, kept.count / (3 * size))
-        guard count >= 3 else { return [] }
+        guard count >= 3 else { return empty }
         let frames = min(2 * rate, kept.count / count)
         var centers = (0..<28).map { 31.25 * pow(2, Double($0) / 3) }
             .filter { $0 * pow(2, 1.0 / 6) <= Double(rate) * 0.45 }
-        guard centers.count >= 5 else { return [] }
+        guard centers.count >= 5 else { return empty }
         let halfThird = pow(2, 1.0 / 6)
         var edges = (centers.map { $0 / halfThird } + [centers.last! * halfThird])
             .map { Int(ceil($0 * Double(size) / Double(rate))) }
-        guard let first = (0..<centers.count).first(where: { edges[$0 + 1] - edges[$0] >= 2 }) else { return [] }
+        guard let first = (0..<centers.count).first(where: { edges[$0 + 1] - edges[$0] >= 2 }) else { return empty }
         centers.removeFirst(first)
         edges.removeFirst(first)
-        guard centers.count >= 5 else { return [] }
+        guard centers.count >= 5 else { return empty }
         let fft = RealFFT(size: size)
         let taper = hann(size)
         var spectrum = Spectrum(size: size)
@@ -46,7 +50,19 @@ enum Equalizer {
         }
         let floor = max(1e-7, quantile(measurements.map(\.power), 0.75) / 1000)
         let active = measurements.filter { $0.power >= floor }.map(\.bands)
-        guard active.count >= 3 else { return [] }
+        guard active.count >= 3 else { return empty }
+        return Measurements(centers: centers, active: active)
+    }
+
+    static func bands(_ measurements: Measurements, strength: RepairStrength) -> [StageResults.Band] {
+        let (centers, active) = (measurements.centers, measurements.active)
+        guard centers.count >= 5, active.count >= 3 else { return [] }
+        let index = strength.rawValue
+        let cutEvidence = [5, 4, 3, 3, 2.75][index]
+        let cutCap = [1.25, 2, 3, 4, 5][index]
+        let cutSlope = [0.30, 0.40, 0.50, 0.60, 0.70][index]
+        let boostEvidence = [7, 5.5, 4.5, 4.5, 4.5][index]
+        let boostCap = [0.4, 0.7, 1, 1, 1][index]
         let spectralFloor = active.map { $0.max()! - 32 }
         var candidates: [(score: Double, band: StageResults.Band)] = []
         for i in 2..<(centers.count - 2) where (90...7100).contains(centers[i]) {

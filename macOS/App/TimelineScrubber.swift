@@ -11,7 +11,6 @@ struct TimelineScrubber: View {
     let image: CGImage?
     let highlightedRange: ClosedRange<Double>?
     let availability: String?
-    var progress: TimelineArtwork.Progress? = nil
     var zoomResetID: Passage? = nil
     let seek: (Double) -> Void
     @State private var drag: Double?
@@ -29,16 +28,8 @@ struct TimelineScrubber: View {
         guard plotWidth > 0, let image else { return zoom }
         return zoom.pixelAligned(sourcePixels: image.width, viewportPixels: viewportPixels)
     }
-    private var remainingLabel: String? {
-        guard let seconds = progress?.remainingSeconds else { return nil }
-        return seconds < 1 ? "Less than 1 s remaining" : "About \(Int(ceil(seconds))) s remaining"
-    }
-
     private var plotHint: String {
-        if let availability {
-            return [availability, remainingLabel].compactMap { $0 }.joined(separator: ". ")
-        }
-        return "Use the left and right arrow keys to scrub. Scroll over the plot to zoom."
+        availability ?? "Use the left and right arrow keys to scrub. Scroll over the plot to zoom."
     }
 
     var body: some View {
@@ -73,14 +64,7 @@ struct TimelineScrubber: View {
                             .accessibilityHidden(true)
                         }
                         if let availability {
-                            VStack(spacing: 4) {
-                                Text(availability)
-                                if let progress {
-                                    ProgressView(value: progress.fraction)
-                                        .frame(width: 106)
-                                    if let remainingLabel { Text(remainingLabel) }
-                                }
-                            }
+                            Text(availability)
                                 .font(.caption).padding(5)
                                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 4))
                                 .frame(width: geometry.size.width)

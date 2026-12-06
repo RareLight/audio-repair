@@ -22,7 +22,8 @@ enum DemucsAssets {
 
 extension RequestWorker {
     func adjustStem(from source: PCMSource, in base: PCMSource, adjustment: StemBalanceAdjustment,
-                    tools: MediaTool) throws -> PCMSource {
+                    tools: MediaTool, checkpoints: PreviewCache? = nil, modelIdentity: String = "",
+                    checkpoint: () throws -> Void = {}) throws -> PCMSource {
         guard base.format == source.format, base.frames == source.frames else { throw WorkerError.protocolViolation }
         let active = adjustment.activeStems
         guard !active.isEmpty, active.allSatisfy({ StemBalanceAdjustment.gainRange.contains(adjustment[$0]) }) else {
@@ -37,7 +38,14 @@ extension RequestWorker {
         defer { try? FileManager.default.removeItem(at: work) }
         let demucs = MediaTool(directory: work)
         let modelRate = DemucsSchedule.rate
-        let modelInput = try resampleStem(source, rate: modelRate, name: "model-input", tools: demucs)
+        let modelInput: PCMSource
+        if let checkpoints, source.format.rate != modelRate {
+            (modelInput, _) = try checkpoints.audio(["demucs input", source.url.path], Bool.self) {
+                (try resampleStem(source, rate: modelRate, name: "model-input", tools: demucs), true)
+            }
+        } else {
+            modelInput = try resampleStem(source, rate: modelRate, name: "model-input", tools: demucs)
+        }
         let schedule = DemucsSchedule(frames: modelInput.frames)
         let delta = try PCMWriter(work.appending(path: "stem-delta.pcm"), format: modelInput.format)
         let overlapSamples = Int(DemucsSchedule.overlap) * 2
@@ -48,26 +56,49 @@ extension RequestWorker {
             defer { try? FileManager.default.removeItem(at: batch) }
             let helper = MediaTool(directory: batch)
             let destination = batch.appending(path: "stems", directoryHint: .isDirectory)
-            var inputs: [URL] = []
-            for index in first..<end {
-                let path = batch.appending(path: "window-\(index).wav")
-                try writeModelWindow(modelInput, range: schedule[index].input, to: path, tools: helper)
-                inputs.append(path)
+            // Keep gain-independent float WAVs in model order. Mix before overlap blending
+            // and resampling so a warm render performs the same arithmetic as a cold one.
+            let stems = checkpoints == nil ? active : StemBalanceAdjustment.Stem.allCases
+            let batchKey = ["separation", source.url.path, modelIdentity, String(first), String(end)]
+            let cached = checkpoints?.read(batchKey, as: Bool.self)?.1
+            let expectedFiles = Int(end - first) * stems.count
+            let files: [URL]
+            if let cached, cached.count == expectedFiles {
+                files = cached
+            } else {
+                if checkpoints != nil { try progress("Separating stems") }
+                var inputs: [URL] = []
+                for index in first..<end {
+                    let path = batch.appending(path: "window-\(index).wav")
+                    try writeModelWindow(modelInput, range: schedule[index].input, to: path, tools: helper)
+                    inputs.append(path)
+                }
+                var arguments = ["separate", "--model", "htdemucs", "--no-download", "--cache", assets.weights.path,
+                                 "--shifts", "0", "--batch-size", "1", "--attention", "fp32",
+                                 "--prefetch", "0", "--io-memory-budget", "0", "--write-workers", "1",
+                                 "--format", "wav-float32",
+                                 "--output", destination.path]
+                if stems.count == 1 { arguments += ["--two-stems", stems[0].rawValue] }
+                try helper.executable(assets.executable.path, arguments + inputs.map(\.path)) { _ in true }
+                files = (first..<end).flatMap { index in
+                    stems.map { destination.appending(path: "htdemucs/window-\(index)/\($0.rawValue).wav") }
+                }
+                if let checkpoints {
+                    for (offset, file) in files.enumerated() {
+                        let window = schedule[first + Int64(offset / stems.count)]
+                        try validateStem(AVAudioFile(forReading: file), window: window)
+                    }
+                    _ = checkpoints.write(batchKey, value: true, files: files)
+                    try checkpoint()
+                }
             }
-            var arguments = ["separate", "--model", "htdemucs", "--no-download", "--cache", assets.weights.path,
-                             "--shifts", "0", "--batch-size", "1", "--attention", "fp32",
-                             "--prefetch", "0", "--io-memory-budget", "0", "--write-workers", "1",
-                             "--format", "wav-float32",
-                             "--output", destination.path]
-            if active.count == 1 { arguments += ["--two-stems", active[0].rawValue] }
-            try helper.executable(assets.executable.path, arguments + inputs.map(\.path)) { _ in true }
 
             for index in first..<end {
                 let window = schedule[index]
-                let folder = destination.appending(path: "htdemucs/window-\(index)", directoryHint: .isDirectory)
                 var samples = [Float](repeating: 0, count: window.kept.count * 2)
                 for (stem, gain) in gainDeltas {
-                    let url = folder.appending(path: "\(stem.rawValue).wav")
+                    guard let position = stems.firstIndex(of: stem) else { throw WorkerError.protocolViolation }
+                    let url = files[Int(index - first) * stems.count + position]
                     try readStem(url, window: window, gain: gain, into: &samples)
                 }
                 guard samples.allSatisfy(\.isFinite) else { throw WorkerError.failed("Demucs returned nonfinite audio.") }
@@ -91,7 +122,7 @@ extension RequestWorker {
                     tail = Array(samples[split...])
                 }
                 try emit(.progress) {
-                    $0.message = adjustment.progressLabel
+                    $0.message = checkpoints == nil ? adjustment.progressLabel : "Mixing stems"
                     $0.fraction = Double(index + 1) / Double(schedule.count)
                 }
             }
@@ -138,12 +169,18 @@ extension RequestWorker {
         try FileManager.default.removeItem(at: raw)
     }
 
+    private func validateStem(_ stem: AVAudioFile, window: DemucsSchedule.Window) throws {
+        guard stem.fileFormat.sampleRate == Double(DemucsSchedule.rate), stem.fileFormat.channelCount == 2,
+              stem.length == window.input.count else {
+            throw WorkerError.failed("Demucs returned a stem with the wrong rate, channels or frame count.")
+        }
+    }
+
     private func readStem(_ url: URL, window: DemucsSchedule.Window, gain: Float, into samples: inout [Float]) throws {
         let stem = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: true)
         let capacity = AVAudioFrameCount(min(window.kept.count, 65_536))
-        guard stem.fileFormat.sampleRate == Double(DemucsSchedule.rate), stem.fileFormat.channelCount == 2,
-              stem.length == window.input.count,
-              stem.processingFormat.isInterleaved,
+        try validateStem(stem, window: window)
+        guard stem.processingFormat.isInterleaved,
               let buffer = AVAudioPCMBuffer(pcmFormat: stem.processingFormat, frameCapacity: capacity) else {
             throw WorkerError.failed("Demucs returned a stem with the wrong rate, channels or frame count.")
         }

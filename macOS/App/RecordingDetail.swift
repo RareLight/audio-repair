@@ -129,7 +129,8 @@ struct RecordingDetail: View {
             RecipeControls(recipe: Binding(get: { model.comparison?.recipe ?? recording.recipe }, set: { recipe in
                 if model.comparison == nil { model.changeRecipe(recipe) }
                 else { model.setComparisonRecipe(recipe) }
-            }))
+            }), preview: model.previewSlider)
+                .id(recording.id)
                 .disabled(locked)
             if model.comparison != nil {
                 ViewThatFits(in: .horizontal) {
@@ -296,6 +297,7 @@ struct RecordingDetail: View {
 
 struct RecipeControls: View {
     @Binding var recipe: Recipe
+    var preview: ((Recipe) -> Void)? = nil
     @State private var strengthExpanded = false
 
     var body: some View {
@@ -312,8 +314,20 @@ struct RecipeControls: View {
             if recipe.balance || recipe.autoEQ {
                 DisclosureGroup(isExpanded: $strengthExpanded) {
                     VStack(alignment: .leading, spacing: 6) {
-                        if recipe.balance { RepairStrengthSlider(title: "Balance", amount: $recipe.balanceAmount) }
-                        if recipe.autoEQ { RepairStrengthSlider(title: "Auto EQ", amount: $recipe.autoEQAmount) }
+                        if recipe.balance {
+                            RepairStrengthSlider(title: "Balance", amount: $recipe.balanceAmount) { amount in
+                                var draft = recipe
+                                draft.balanceAmount = amount
+                                preview?(draft)
+                            }
+                        }
+                        if recipe.autoEQ {
+                            RepairStrengthSlider(title: "Auto EQ", amount: $recipe.autoEQAmount) { amount in
+                                var draft = recipe
+                                draft.autoEQAmount = amount
+                                preview?(draft)
+                            }
+                        }
                     }
                     .padding(.top, 5)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -326,7 +340,11 @@ struct RecipeControls: View {
                 .font(.callout)
                 .instantDisclosure(strengthExpanded)
             }
-            StemGainControls(adjustment: $recipe.stemBalance)
+            StemGainControls(adjustment: $recipe.stemBalance) { adjustment in
+                var draft = recipe
+                draft.stemBalance = adjustment
+                preview?(draft)
+            }
         }
     }
 }

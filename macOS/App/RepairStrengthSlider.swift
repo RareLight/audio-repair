@@ -4,6 +4,7 @@ import SwiftUI
 struct RepairStrengthSlider: View {
     let title: String
     @Binding var amount: RepairStrength
+    var preview: ((RepairStrength) -> Void)? = nil
     @State private var draft: RepairStrength?
 
     var body: some View {
@@ -13,7 +14,11 @@ struct RepairStrengthSlider: View {
                 .accessibilityHidden(true)
             Slider(value: Binding(get: { Double(shown.rawValue) }, set: { value in
                 guard let step = RepairStrength(rawValue: Int(value.rounded())) else { return }
-                if draft == nil { amount = step } else { draft = step }
+                if draft == nil { amount = step }
+                else if draft != step {
+                    draft = step
+                    preview?(step)
+                }
             }), in: 0...4, step: 1) {
                 Text("\(title) strength")
             } minimumValueLabel: {

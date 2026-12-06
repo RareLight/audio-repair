@@ -275,6 +275,159 @@ class NativeWorkerTests(unittest.TestCase):
         self.assertGreater(levels[0], levels[1])
         self.assertGreater(levels[1], levels[2])
 
+    def live_preview(self, selected, settings, label, *, checkpoints=True, interval=None, **options):
+        folder = self.root / label
+        folder.mkdir()
+        if checkpoints:
+            options["previewCheckpoints"] = str(self.root / "checkpoints")
+        events = self.request("preview", **selected, recipe=settings, cache=str(folder),
+                              passage=interval or passage(4, 5), **options)
+        takes = {event["event"]: event["take"] for event in events if event["event"] in ("original", "preview")}
+        for name, take in takes.items():
+            if name == "original":
+                self.assertEqual(take.get("loudness"), events[-1].get("originalLoudness"))
+        return (events[-1]["stages"], takes, [e.get("message") for e in events if e["event"] == "progress"])
+
+    def assert_preview_equal(self, warm, cold, *, atol=0):
+        self.assertEqual(warm[0], cold[0])
+        for name, left in warm[1].items():
+            right = cold[1][name]
+            for metric in ("start", "frames", "rate", "peak", "loudness"):
+                if metric == "peak" and atol:
+                    self.assertAlmostEqual(left.get(metric), right.get(metric), delta=atol)
+                else:
+                    self.assertEqual(left.get(metric), right.get(metric), (name, metric))
+            np.testing.assert_allclose(sf.read(left["path"], dtype="float32")[0],
+                                       sf.read(right["path"], dtype="float32")[0], rtol=0, atol=atol)
+
+    def test_live_preview_reuses_matching_dsp_and_rebuilds_invalidated_products(self):
+        source = self.root / "live.wav"
+        audio = colored_noise(12, (250, 12), (3200, 12))
+        sf.write(source, np.column_stack((audio * 1.85, audio)), RATE, subtype="FLOAT")
+        selected = self.stereo(source)
+        ref = passage(0, 4)
+        regular = recipe(balance=True, auto_eq=True)
+        first = self.live_preview(selected, regular, "first", reference=ref)
+        self.assertIn("Applying stereo balance", first[2])
+        self.assertIn("Analyzing tonal balance", first[2])
+
+        strong_eq = dict(regular, autoEQStrength=4)
+        warm_eq = self.live_preview(selected, strong_eq, "warm-eq", reference=ref)
+        for skipped in ("Decoding passage", "Decoding balance reference", "Analyzing stereo balance",
+                        "Applying stereo balance", "Analyzing tonal balance", "Preparing original audio"):
+            self.assertNotIn(skipped, warm_eq[2])
+        self.assertIn("Checking for sibilance", warm_eq[2])
+        self.assertEqual(first[1]["original"]["contentID"], warm_eq[1]["original"]["contentID"])
+        self.assert_preview_equal(warm_eq, self.live_preview(selected, strong_eq, "cold-eq", checkpoints=False,
+                                                             reference=ref))
+        self.assertNotEqual(first[0]["bands"], warm_eq[0]["bands"])
+
+        strong_balance = dict(strong_eq, balanceStrength=4)
+        warm_balance = self.live_preview(selected, strong_balance, "warm-balance", reference=ref)
+        self.assertNotIn("Analyzing stereo balance", warm_balance[2])
+        self.assertNotIn("Analyzing balance reference", warm_balance[2])
+        self.assertIn("Applying stereo balance", warm_balance[2])
+        self.assertIn("Analyzing tonal balance", warm_balance[2])
+        self.assert_preview_equal(warm_balance, self.live_preview(selected, strong_balance, "cold-balance",
+                                                                  checkpoints=False, reference=ref))
+        new_ref = self.live_preview(selected, strong_balance, "new-ref", reference=passage(1, 4))
+        self.assertIn("Decoding balance reference", new_ref[2])
+        self.assertNotIn("Analyzing stereo balance", new_ref[2])
+        back = self.live_preview(selected, regular, "back", reference=ref)
+        self.assert_preview_equal(back, first)
+        self.assertEqual(back[2], [])
+
+        bypass = self.live_preview(selected, recipe(), "bypass")
+        self.assertEqual(bypass[2], [])
+        self.assertEqual(bypass[1]["original"]["contentID"], bypass[1]["preview"]["contentID"])
+        self.assertEqual(bypass[0]["processingOrder"], [])
+        changed_rate = self.live_preview(selected, regular, "resampled", reference=ref, rate=44_100)
+        self.assertNotIn("Analyzing tonal balance", changed_rate[2])
+        self.assertEqual(changed_rate[1]["preview"]["rate"], 44_100)
+        self.assert_preview_equal(changed_rate, self.live_preview(selected, regular, "cold-rate",
+                                                                  checkpoints=False, rate=44_100, reference=ref))
+
+        manifests = list((self.root / "checkpoints").glob("*/manifest.json"))
+        decode_entry = next(path.parent for path in manifests
+                            if isinstance(value := json.loads(path.read_text())["value"], dict)
+                            and isinstance(value.get("metadata"), dict)
+                            and (bounds := value["metadata"].get("kept")) and bounds[1] - bounds[0] == 5 * RATE)
+        (decode_entry / "0").write_bytes(b"truncated")
+        recovered = self.live_preview(selected, regular, "recovered", reference=ref)
+        self.assertTrue({"Decoding passage", "Decoding balance reference"}.intersection(recovered[2]))
+        self.assert_preview_equal(recovered, first)
+
+        for mode in ("waveform", "spectrogram"):
+            images = []
+            for index, render in enumerate((first, recovered)):
+                directory = self.root / f"{mode}-{index}"
+                directory.mkdir()
+                self.request("visualize", cache=str(directory), visualization=mode,
+                             visualizationTake=render[1]["preview"])
+                images.append((directory / "timeline.png").read_bytes())
+            self.assertEqual(*images)
+
+    @unittest.skipUnless(os.environ.get("AUDIO_REPAIR_DEMUCS"), "configure the Demucs assets")
+    def test_live_stem_edits_reuse_separation_and_preserve_cold_mix(self):
+        source = self.root / "live-stems.wav"
+        audio = voiced_bed(4)
+        sf.write(source, np.column_stack((audio, audio * 0.85)), 96_000, subtype="FLOAT")
+        selected = self.stereo(source)
+        interval = passage(0, 4)
+        actual = Path(os.environ["AUDIO_REPAIR_DEMUCS"]).resolve()
+        wrapper = self.root / "controlled-demucs"
+        wrapper.mkdir()
+        for name in ("weights", "mlx-swift_Cmlx.bundle"):
+            (wrapper / name).symlink_to(actual / name)
+        executable = wrapper / "demucs-mlx-swift"
+        executable.write_text(
+            '#!/bin/sh\nif [ -n "$PREVIEW_SUPERSEDE_FILE" ]; then touch "$PREVIEW_SUPERSEDE_FILE"; fi\n'
+            'exec "$PREVIEW_DEMUCS_HELPER" "$@"\n'
+        )
+        executable.chmod(0o700)
+        interrupted = self.root / "interrupted"
+        interrupted.mkdir()
+        with mock.patch.dict(os.environ, dict(AUDIO_REPAIR_DEMUCS=str(wrapper),
+                                              PREVIEW_DEMUCS_HELPER=str(actual / executable.name))):
+            with mock.patch.dict(os.environ, PREVIEW_SUPERSEDE_FILE=str(interrupted / "superseded")):
+                events = self.request("preview", **selected, recipe=recipe(stem="vocals"), passage=interval,
+                                      cache=str(interrupted), previewCheckpoints=str(self.root / "checkpoints"),
+                                      failure="CancellationError")
+                self.assertIn("Separating stems", [event.get("message") for event in events])
+                self.assertFalse((interrupted / "preview.wav").exists())
+            first = self.live_preview(selected, recipe(stem="vocals"), "stem-first", interval=interval)
+            self.assertNotIn("Separating stems", first[2])
+            edited = dict(recipe(), stemBalance=dict(gains=dict(vocals=-3, drums=4)))
+            warm = self.live_preview(selected, edited, "stem-warm", interval=interval)
+        self.assert_preview_equal(first, self.live_preview(selected, recipe(stem="vocals"), "stem-cold",
+                                                           checkpoints=False, interval=interval), atol=NORMAL_TOLERANCE)
+        self.assertNotIn("Separating stems", warm[2])
+        self.assertNotIn("Decoding passage", warm[2])
+        self.assert_preview_equal(warm, self.live_preview(selected, edited, "stem-edit-cold",
+                                                          checkpoints=False, interval=interval), atol=NORMAL_TOLERANCE)
+        dry = self.live_preview(selected, recipe(), "stem-bypass", interval=interval)
+        self.assertIn("Decoding passage", dry[2])
+        self.assertEqual(dry[0]["processingOrder"], [])
+
+    @unittest.skipUnless(os.environ.get("AUDIO_REPAIR_APOLLO_MODELS"), "configure Apollo Core ML assets")
+    def test_live_restore_checkpoint_survives_an_eq_edit(self):
+        source = self.root / "live-restore.wav"
+        audio = voiced_bed(2)
+        sf.write(source, np.column_stack((audio, audio)), 48_000, subtype="FLOAT")
+        selected = self.stereo(source)
+        interval = passage(0, 2)
+        first = self.live_preview(selected, recipe(restore=True), "restore-first", interval=interval)
+        self.assertIn("Loading repair model", first[2])
+        edited = recipe(restore=True, auto_eq=True)
+        warm = self.live_preview(selected, edited, "restore-warm", interval=interval)
+        self.assertNotIn("Loading repair model", warm[2])
+        self.assertNotIn("Decoding passage", warm[2])
+        self.assert_preview_equal(warm, self.live_preview(selected, edited, "restore-cold", checkpoints=False,
+                                                         interval=interval), atol=NORMAL_TOLERANCE)
+        dry = self.live_preview(selected, recipe(), "restore-bypass", interval=interval)
+        self.assertIn("Decoding passage", dry[2])
+        self.assertEqual(dry[1]["preview"]["rate"], 48_000)
+
     def test_visualization_is_preview_only_and_reports_progress(self):
         from struct import unpack
 

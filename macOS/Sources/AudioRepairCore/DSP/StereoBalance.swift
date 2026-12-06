@@ -49,8 +49,26 @@ struct BalanceCurve {
 }
 
 enum StereoBalance {
+    struct Measurements: Codable {
+        let centers: [Int64]
+        let differences: [[Double]]
+    }
+
+    static func measurements(_ source: PCMSource, bounds: Range<Int64>,
+                             maxWorkers: Int = DSPWorkers.maximum) throws -> Measurements {
+        let (centers, differences) = try measure(source, bounds: bounds, maxWorkers: maxWorkers)
+        return Measurements(centers: centers, differences: differences)
+    }
+
     static func estimate(_ source: PCMSource, reference: (PCMSource, Range<Int64>)? = nil,
                          strength: RepairStrength = .regular, maxWorkers: Int = DSPWorkers.maximum) throws -> BalanceCurve {
+        let dry = try measurements(source, bounds: 0..<source.frames, maxWorkers: maxWorkers)
+        let ref = try reference.map { try measurements($0.0, bounds: $0.1, maxWorkers: maxWorkers) }
+        return curve(dry, frames: source.frames, reference: ref, strength: strength)
+    }
+
+    static func curve(_ dry: Measurements, frames: Int64, reference: Measurements?,
+                      strength: RepairStrength) -> BalanceCurve {
         let index = strength.rawValue
         let persistence = [12, 10, 8, 8, 8][index]
         let driftThreshold = [1.7, 1.3, 1, 1, 1][index]
@@ -58,12 +76,12 @@ enum StereoBalance {
         let trimLimit = [1.25, 2, 3, 4, 5][index]
         let response = [0.5, 0.75, 1, 1, 1][index]
         func trim(_ db: Double) -> Double { min(trimLimit, max(-trimLimit, response * db)) }
-        let (centers, differences) = try measure(source, bounds: 0..<source.frames, maxWorkers: maxWorkers)
+        let (centers, differences) = (dry.centers, dry.differences)
         var fixed = 0.0
         var referenceUsed = false
         var baseline = Array(repeating: Double.nan, count: 4)
-        if let (audio, bounds) = reference {
-            let (_, measured) = try measure(audio, bounds: bounds, maxWorkers: maxWorkers)
+        if let reference {
+            let measured = reference.differences
             let minimum = max(8, Int(ceil(0.75 * Double(measured.count))))
             baseline = (0..<4).map { band in
                 let active = measured.map { $0[band] }.filter(\.isFinite).sorted()
@@ -125,7 +143,7 @@ enum StereoBalance {
                                unfiltered[min(i + 1, unfiltered.count - 1)]) * 0.25
             }
         }
-        let positions = [0] + centers + [source.frames]
+        let positions = [0] + centers + [frames]
         let gains = [movement.first ?? 0] + movement + [movement.last ?? 0]
         return BalanceCurve(centers: positions, correction: gains.map { trim(fixed + $0) },
                             fixed: trim(fixed), referenceUsed: referenceUsed,

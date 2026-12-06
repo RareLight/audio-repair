@@ -52,7 +52,7 @@ final class RepairModel {
         let processed: AudioTake
         let stages: StageResults?
         let directory: URL
-        let recipe: Recipe
+        let key: PreviewKey
     }
 
     struct PreviewKey: Hashable {
@@ -74,6 +74,7 @@ final class RepairModel {
     private let preferences: UserDefaults
     private let store: QueueStore
     private let auditionRoot: URL
+    @ObservationIgnored private var auditionSession: AuditionSession?
     @ObservationIgnored private var cache: [(PreviewKey, Trial)] = []
     @ObservationIgnored private var previewTask: Task<Void, Never>?
     @ObservationIgnored private var listenTask: Task<Void, Never>?
@@ -88,7 +89,12 @@ final class RepairModel {
     @ObservationIgnored private var stabilization: Task<Void, Never>?
     @ObservationIgnored private var pending: PreviewRequest?
     @ObservationIgnored private var runningPreview: PreviewRequest?
+    @ObservationIgnored private var runningDirectory: URL?
+    @ObservationIgnored private var sliderUpdate: Task<Void, Never>?
+    private var draftRecipe: Recipe?
+    private(set) var livePreview = false
     @ObservationIgnored private var previewToken = UUID()
+    @ObservationIgnored private var runningToken: UUID?
     @ObservationIgnored private var listenToken = UUID()
     private var block: PlaybackBlock?
     private var pinned: Trial?
@@ -105,6 +111,7 @@ final class RepairModel {
         didSet {
             UserDefaults.standard.set(workspacePath, forKey: "workerWorkspace")
             if oldValue != workspacePath {
+                livePreview = false
                 cancelPreview()
                 comparison = nil
                 clearListening()
@@ -129,11 +136,16 @@ final class RepairModel {
     var hasAlignedPair: Bool { block?.canSwitch == true }
     var isAuditioningPreview: Bool { pinned != nil || comparison != nil }
     var isPreviewOutdated: Bool {
-        guard comparison == nil, let pinned else { return false }
-        return selected?.recipe != pinned.recipe
+        guard let item = selected else { return false }
+        if let comparison {
+            if let candidate = comparison.candidate { return !matches(candidate, recipe: draftRecipe ?? comparison.recipe, item: item) }
+            return block != nil && comparison.baseline == nil
+        }
+        guard let pinned else { return false }
+        return !matches(pinned, recipe: draftRecipe ?? item.recipe, item: item)
     }
     var previewPlaybackRange: PreviewPlaybackRange? {
-        guard pinned != nil || comparison?.baseline != nil else { return nil }
+        guard isAuditioningPreview else { return nil }
         return block?.previewRange(for: desiredSide)
     }
     var previewArtworkTakes: [AudioTake] {
@@ -146,7 +158,8 @@ final class RepairModel {
     var playbackRequested: Bool { pendingPreviewSeekPlay ?? player.isPlaying }
     var canApplyComparison: Bool {
         guard let item = selected, item.receipt == nil, item.attempt == nil, !frozen.contains(item.id) else { return false }
-        return comparison?.candidate != nil
+        guard draftRecipe == nil, let comparison, let candidate = comparison.candidate else { return false }
+        return matches(candidate, recipe: comparison.recipe, item: item)
     }
     var duration: Double { selected?.track?.duration?.seconds ?? 0 }
     var passage: Passage { selected?.lastPassage ?? Passage(start: 0) }
@@ -240,6 +253,7 @@ final class RepairModel {
 
     func select(_ id: UUID?) {
         guard id != queue.selected else { return }
+        livePreview = false
         cancelPreview()
         comparison = nil
         previewStages = nil
@@ -360,20 +374,42 @@ final class RepairModel {
         comparison = nil
         cancelPreview()
         clearListening()
+        refreshPreview()
     }
 
     func changeRecipe(_ recipe: Recipe) {
-        guard let selected, selected.recipe != recipe, !frozen.contains(selected.id) else { return }
-        edit(selected.id) { $0.recipe = recipe; $0.exportIssue = nil }
-        // Keep the existing audition available until the user explicitly renders these settings.
-        cancelPreview()
-        if pinned != nil { previewStages = nil }
+        guard let selected, !frozen.contains(selected.id) else { return }
+        clearSliderDraft()
+        if selected.recipe != recipe {
+            edit(selected.id) { $0.recipe = recipe; $0.exportIssue = nil }
+        }
+        refreshPreview()
+    }
+
+    func previewSlider(_ recipe: Recipe) {
+        guard livePreview, let item = selected, item.receipt == nil, !frozen.contains(item.id) else { return }
+        draftRecipe = recipe
+        sliderUpdate?.cancel()
+        sliderUpdate = Task {
+            do {
+                try await Task.sleep(for: .milliseconds(180))
+                refreshPreview()
+            } catch is CancellationError {
+                // Another stepped value or the final commit replaced this request.
+            } catch {}
+        }
+    }
+
+    private func clearSliderDraft() {
+        sliderUpdate?.cancel()
+        sliderUpdate = nil
+        draftRecipe = nil
     }
 
     func setLength(_ length: Double) {
         guard let id = queue.selected else { return }
         let playing = playbackRequested
-        changePassage(id, to: Passage(start: passage.start, duration: length))
+        guard !changePassage(id, to: Passage(start: passage.start, duration: length)) else { return }
         seek(passage.start.seconds, play: playing, preservePassage: true)
     }
 
@@ -394,42 +430,38 @@ final class RepairModel {
     func choosePassage(_ passage: Passage) {
         guard let id = queue.selected else { return }
         let playing = playbackRequested
-        changePassage(id, to: passage)
+        guard !changePassage(id, to: passage) else { return }
         seek(passage.start.seconds, play: playing, preservePassage: true)
     }
 
-    private func changePassage(_ id: UUID, to passage: Passage) {
-        if isAuditioningPreview { desiredSide = .original }
+    private func changePassage(_ id: UUID, to passage: Passage) -> Bool {
+        guard passage != self.passage else { return false }
         updatePassage(id, passage)
+        if livePreview, selected?.receipt == nil {
+            comparison?.baseline = nil
+            comparison?.candidate = nil
+            refreshPreview()
+            return true
+        }
+        if isAuditioningPreview { desiredSide = .original }
         cancelPreview()
         pinned = nil
         previewStages = nil
         comparison?.baseline = nil
         comparison?.candidate = nil
+        return false
     }
 
     func pinReference() {
         guard let item = selected, let stream = item.stream else { return }
         edit(item.id) { $0.reference = SavedPassage(stream: stream, range: passage) }
-        invalidatePreview()
+        refreshPreview()
     }
 
     func clearReference() {
         guard let id = queue.selected else { return }
         edit(id) { $0.reference = nil }
-        invalidatePreview()
-    }
-
-    private func invalidatePreview() {
-        let hadTrial = isAuditioningPreview
-        comparison = nil
-        pinned = nil
-        previewStages = nil
-        cancelPreview()
-        if hadTrial {
-            desiredSide = .original
-            seek(player.position, play: player.isPlaying, preservePassage: true)
-        }
+        refreshPreview()
     }
 
     func relink(_ item: Recording, to url: URL, finished: Bool) {
@@ -549,6 +581,7 @@ final class RepairModel {
         await inspectionTask?.value
         await recoveryTask?.value
         try? FileManager.default.removeItem(at: auditionRoot)
+        auditionSession = nil
     }
 
     private func recoverInterrupted() {
@@ -674,6 +707,7 @@ final class RepairModel {
     }
 
     func cancelPreview() {
+        clearSliderDraft()
         pending = nil
         runningPreview = nil
         previewToken = UUID()
@@ -682,35 +716,85 @@ final class RepairModel {
         previewFraction = nil
     }
 
+    private func effectiveRecipe(_ recipe: Recipe) -> Recipe {
+        var effective = recipe
+        effective.stemBalance = recipe.activeStemBalance
+        if !recipe.balance { effective.balanceAmount = .regular }
+        if !recipe.autoEQ { effective.autoEQAmount = .regular }
+        return effective
+    }
+
+    private func matches(_ trial: Trial, recipe: Recipe, item: Recording) -> Bool {
+        trial.key.recipe == effectiveRecipe(recipe) && trial.key.passage == passage &&
+            trial.key.source == item.inspection?.identity && trial.key.stream == item.stream &&
+            trial.key.reference == (recipe.balance ? item.balanceReference : nil)
+    }
+
     func requestPreview() {
         guard let item = selected, item.receipt == nil else { return }
-        cancelPreview()
-        enqueuePreview(for: item, take: comparison.map { $0.baseline == nil ? .baseline : .candidate })
+        livePreview = true
+        refreshPreview(force: true)
+    }
+
+    private func refreshPreview(force: Bool = false) {
+        guard livePreview, let item = selected, item.receipt == nil else { return }
+        let take: ComparisonTake? = comparison.map { $0.baseline == nil ? .baseline : .candidate }
+        enqueuePreview(for: item, take: take, force: force)
         tryPendingPreview()
     }
 
-    private func enqueuePreview(for recording: Recording, take: ComparisonTake?) {
+    private func enqueuePreview(for recording: Recording, take: ComparisonTake?, force: Bool = false) {
         var item = recording
-        guard let identity = item.inspection?.identity,
-              let stream = item.stream else { return }
-        if let comparison {
-            item.recipe = take == .baseline ? comparison.baselineRecipe : comparison.recipe
+        guard let identity = item.inspection?.identity, let stream = item.stream else { return }
+        let recipe = if let comparison {
+            take == .baseline ? comparison.baselineRecipe : (draftRecipe ?? comparison.recipe)
+        } else {
+            draftRecipe ?? item.recipe
         }
-        guard item.recipe.isEnabled else { return }
-        let key = PreviewKey(engine: worker.engine, source: identity, stream: stream, passage: passage,
-                             recipe: item.recipe, reference: item.balanceReference,
-                             listeningRate: take == .candidate ? comparison?.baseline?.processed.rate : nil)
+        item.recipe = effectiveRecipe(recipe)
+        guard let engine = worker.previewIdentity(for: item.recipe) else { return }
+        let rate = take == .candidate ? comparison?.baseline?.processed.rate : nil
+        let key = PreviewKey(engine: engine, source: identity, stream: stream, passage: passage,
+                             recipe: item.recipe, reference: item.recipe.balance ? item.balanceReference : nil,
+                             listeningRate: rate == (item.recipe.restore ? 44_100 : item.track?.rate) ? nil : rate)
+        if pending?.key == key, pending?.comparisonTake == take { return }
+        if previewToken == runningToken, runningPreview?.key == key, runningPreview?.comparisonTake == take { return }
+        let displayed = switch take {
+        case .candidate: comparison?.candidate
+        case .baseline: comparison?.baseline
+        case nil: pinned
+        }
+        if !force, runningPreview == nil, pending == nil, displayed?.key == key { return }
+
         pending = PreviewRequest(key: key, recording: item, comparisonTake: take)
+        previewFraction = nil
+        previewStatus = "Updating preview"
+        if let runningPreview {
+            previewToken = UUID()
+            guard let runningDirectory else { previewTask?.cancel(); return }
+            let old = runningPreview.key
+            let rate = item.track?.rate
+            let sharesDecode = old.source == key.source && old.stream == key.stream && old.passage == key.passage &&
+                (old.recipe.restore == key.recipe.restore || rate == 44_100) &&
+                (old.recipe.activeStemBalance == nil) == (key.recipe.activeStemBalance == nil)
+            let reusableModel = (old.recipe.restore && key.recipe.restore) || key.recipe.activeStemBalance != nil
+            let marker = runningDirectory.appending(path: "superseded")
+            if !sharesDecode || !reusableModel ||
+                (!FileManager.default.fileExists(atPath: marker.path) && (try? Data().write(to: marker)) == nil) {
+                previewTask?.cancel()
+            }
+        }
     }
 
     private func tryPendingPreview() {
         guard !isQuitting, previewTask == nil, let next = pending,
               next.recording.id == selected?.id else { return }
-        if next.comparisonTake == .candidate, let comparison, let baseline = comparison.baseline,
-           comparison.recipe == comparison.baselineRecipe {
+        do {
+            try worker.validatePreviewSource(next.recording.path, identity: next.key.source)
+        } catch {
             pending = nil
             previewStatus = nil
-            completePreview(baseline, for: next)
+            listeningIssue = error.localizedDescription
             return
         }
         if let cached = cache.last(where: { $0.0 == next.key })?.1,
@@ -718,6 +802,7 @@ final class RepairModel {
            FileManager.default.fileExists(atPath: cached.original.path) {
             pending = nil
             previewStatus = nil
+            listeningIssue = nil
             completePreview(cached, for: next)
             tryPendingPreview()
             return
@@ -738,6 +823,7 @@ final class RepairModel {
         let token = UUID()
         previewToken = token
         runningPreview = next
+        runningToken = token
         previewStatus = "Preparing preview"
         previewFraction = nil
         listeningIssue = nil
@@ -747,6 +833,8 @@ final class RepairModel {
             defer {
                 previewTask = nil
                 runningPreview = nil
+                runningToken = nil
+                runningDirectory = nil
                 if previewToken == token { previewStatus = nil; previewFraction = nil }
                 if let directory, earlyDirectory != directory, !cache.contains(where: { $0.1.directory == directory }) {
                     try? FileManager.default.removeItem(at: directory)
@@ -754,17 +842,30 @@ final class RepairModel {
                 tryPendingPreview()
             }
             do {
+                guard previewToken == token, !Task.isCancelled else { return }
                 let root = try newCacheDirectory()
                 directory = root
+                runningDirectory = root
                 var request = WorkerRequest(.preview, recording: next.recording)
                 request.passage = next.key.passage
                 request.cache = root.path
+                request.previewCheckpoints = auditionRoot.appending(path: "checkpoints").path
                 request.rate = next.key.listeningRate
                 let prepared = PreviewEvents()
                 let final = try await client.run(request) { [weak self] event in
                     prepared.append(event)
                     Task { @MainActor in
-                        guard let self, self.previewToken == token else { return }
+                        guard let self, self.runningToken == token else { return }
+                        if self.previewToken != token {
+                            if event.event == .progress, self.pending != nil,
+                               self.previewStatus != "Waiting for resources",
+                               FileManager.default.fileExists(atPath: root.appending(path: "superseded").path),
+                               ["Loading repair model", "Restoring audio", "Separating stems"].contains(event.message ?? "") {
+                                self.previewStatus = event.message
+                                self.previewFraction = event.fraction
+                            }
+                            return
+                        }
                         if event.event == .progress {
                             self.previewStatus = event.message
                             self.previewFraction = event.fraction
@@ -780,17 +881,17 @@ final class RepairModel {
                 }
                 original.loudness = final.originalLoudness
                 let trial = Trial(original: original, processed: candidate, stages: final.stages,
-                                  directory: root, recipe: next.key.recipe)
+                                  directory: root, key: next.key)
                 cache.removeAll { $0.0 == next.key }
                 cache.append((next.key, trial))
-                if (cache.count > 3), let index = cache.firstIndex(where: {
+                completePreview(trial, for: next)
+                while cache.count > 3, let index = cache.firstIndex(where: {
                     $0.1.directory != pinned?.directory && $0.1.directory != comparison?.baseline?.directory
                         && $0.1.directory != comparison?.candidate?.directory && $0.1.directory != root
                 }) {
                     let old = cache.remove(at: index)
                     try? FileManager.default.removeItem(at: old.1.directory)
                 }
-                completePreview(trial, for: next)
             } catch is CancellationError {
                 // If Original became ready, its decoded buffer stays available.
             } catch {
@@ -831,8 +932,11 @@ final class RepairModel {
         case .baseline:
             guard comparison != nil else { return }
             comparison?.baseline = trial
-            presentComparison()
-            enqueuePreview(for: request.recording, take: .candidate)
+            presentComparison(reposition: true)
+            if let item = selected {
+                runningPreview = nil
+                enqueuePreview(for: item, take: .candidate)
+            }
         case .candidate:
             guard comparison?.baseline != nil else { return }
             comparison?.candidate = trial
@@ -843,12 +947,13 @@ final class RepairModel {
     }
 
     private func show(_ trial: Trial) {
+        let reposition = pinned?.key.passage != nil && pinned?.key.passage != trial.key.passage
         pinned = trial
         previewStages = trial.stages
         let aligned = trial.original.start == trial.processed.start &&
             trial.original.frames == trial.processed.frames && trial.original.rate == trial.processed.rate
         let next = PlaybackBlock(original: trial.original, candidate: trial.processed, aligned: aligned, issue: nil)
-        present(next)
+        present(next, reposition: reposition)
     }
 
     func beginComparison() {
@@ -863,17 +968,10 @@ final class RepairModel {
     }
 
     func setComparisonRecipe(_ recipe: Recipe) {
-        guard let comparison, comparison.recipe != recipe else { return }
-        let hadCandidate = comparison.candidate != nil
-        self.comparison?.recipe = recipe
-        self.comparison?.candidate = nil
-        if comparison.baseline != nil {
-            cancelPreview()
-            if hadCandidate {
-                desiredSide = .original
-                presentComparison()
-            }
-        }
+        guard comparison != nil else { return }
+        clearSliderDraft()
+        comparison?.recipe = recipe
+        refreshPreview()
     }
 
     func applyComparison() {
@@ -895,7 +993,7 @@ final class RepairModel {
         }
     }
 
-    private func presentComparison() {
+    private func presentComparison(reposition: Bool = false) {
         guard let comparison, let baseline = comparison.baseline else { return }
         let base = baseline.processed
         let other = comparison.candidate?.processed
@@ -905,14 +1003,15 @@ final class RepairModel {
         } ?? false
         let next = PlaybackBlock(original: base, candidate: other, aligned: aligned,
                                  issue: other != nil && !aligned ? "These two previews have different audio grids." : nil)
-        present(next)
+        present(next, reposition: reposition)
     }
 
-    private func present(_ next: PlaybackBlock) {
+    private func present(_ next: PlaybackBlock, reposition: Bool = false) {
         guard let range = next.previewRange(for: desiredSide) else { return }
         releaseEarlyOriginal()
         isPrefetching = false
-        let time = (range.start..<(range.start + range.duration)).contains(player.position) ? player.position : range.start
+        let time = !reposition && (range.start..<(range.start + range.duration)).contains(player.position)
+            ? player.position : range.start
         block = next
         listeningIssue = next.issue
         loadPreview(next, at: time, play: playbackRequested)
@@ -957,6 +1056,7 @@ final class RepairModel {
     func listenToFinished() {
         let playing = player.isPlaying
         let position = player.ready ? player.position : passage.start.seconds
+        livePreview = false
         cancelPreview()
         comparison = nil
         clearListening()
@@ -995,7 +1095,10 @@ final class RepairModel {
         guard !isQuitting, let item = selected, item.track != nil, duration > 0 else { return }
         let target = min(max(0, time), max(0, duration - 0.05))
         if !preservePassage {
-            changePassage(item.id, to: Passage(start: target, duration: passage.duration.seconds))
+            if changePassage(item.id, to: Passage(start: target, duration: passage.duration.seconds)) {
+                if play != playbackRequested { togglePlay() }
+                return
+            }
         }
         if let block, let range = previewPlaybackRange {
             loadPreview(block, at: range.seekTime(at: target - range.start), play: play)
@@ -1052,6 +1155,7 @@ final class RepairModel {
     }
 
     private func newCacheDirectory() throws -> URL {
+        if auditionSession == nil { auditionSession = try AuditionSession(directory: auditionRoot) }
         let destination = auditionRoot.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])

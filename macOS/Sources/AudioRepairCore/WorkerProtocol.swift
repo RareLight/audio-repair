@@ -20,6 +20,7 @@ public struct WorkerRequest: Codable, Sendable {
     public var attempt: UUID?
     public var journal: String?
     public var cache: String?
+    public var previewCheckpoints: String?
     public var measure: Bool?
     public var rate: Int?
     public var side: String?
@@ -51,6 +52,11 @@ public struct AudioTake: Codable, Hashable, Sendable {
     public let frames: Int64
     public let peak: Double
     public var loudness: Double?
+    public internal(set) var contentID: String? = nil
+
+    public func atPath(_ path: String) -> Self {
+        Self(path: path, start: start, rate: rate, frames: frames, peak: peak, loudness: loudness, contentID: contentID)
+    }
 }
 
 public struct WorkerEvent: Codable, Sendable {

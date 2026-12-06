@@ -7,7 +7,7 @@ struct MediaTool {
     static let input = ["-protocol_whitelist", "file,pipe"]
     static let ffmpeg = ["-nostdin", "-v", "error", "-xerror", "-n"]
 
-    private func toolPath(_ name: String) throws -> String {
+    func toolPath(_ name: String) throws -> String {
         let env = ProcessInfo.processInfo.environment
         let roots = [
             env["AUDIO_REPAIR_MEDIA_TOOLS"],

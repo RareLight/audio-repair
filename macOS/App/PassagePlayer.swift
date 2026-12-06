@@ -14,11 +14,12 @@ struct PassagePlayer: View {
         let takes: [AudioTake]
         let mode: AudioVisualizationMode?
         let allowsParallel: Bool
+        let updating: Bool
     }
 
     private var artworkSelection: ArtworkSelection {
         ArtworkSelection(takes: model.previewArtworkTakes, mode: timelineDisplay.mode,
-                         allowsParallel: model.allowsParallelArtwork)
+                         allowsParallel: model.allowsParallelArtwork, updating: model.isPreviewActive)
     }
 
     var body: some View {
@@ -64,8 +65,8 @@ struct PassagePlayer: View {
                     }
                     previewScrubber(preview)
                     if model.isPreviewOutdated {
-                        Text("Previous settings").font(.caption).foregroundStyle(.secondary)
-                            .help("Render Preview to audition the current repair settings.")
+                        Text(model.isPreviewActive ? "Updating preview" : "Previous preview")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 .padding(compact ? 5 : 8)
@@ -81,13 +82,23 @@ struct PassagePlayer: View {
                     VStack(alignment: .leading) { locateActions(fallback) }
                 }
             }
-            if let status = model.previewStatus {
+            if let status = model.previewStatus ?? plotStatus {
+                let plotProgress = model.previewStatus == nil ? plotKey.flatMap { artwork.progress[$0] } : nil
                 HStack {
-                    if let fraction = model.previewFraction { ProgressView(value: fraction).frame(width: 110) }
-                    else if status != "Waiting for resources" { ProgressView().controlSize(.small) }
+                    if let fraction = model.previewFraction ?? plotProgress?.fraction {
+                        ProgressView(value: fraction).frame(width: 110)
+                    } else if status != "Waiting for resources" {
+                        ProgressView().controlSize(.small)
+                    }
                     Text(status)
+                    if let seconds = plotProgress?.remainingSeconds {
+                        Text(seconds < 1 ? "Less than 1 s remaining" : "About \(Int(ceil(seconds))) s remaining")
+                    }
                 }
                 .font(.caption).foregroundStyle(.secondary)
+            }
+            if model.previewStatus == nil, let key = plotKey, artwork.unavailable.contains(key) {
+                Button("Retry Visualization") { artwork.retry(key, worker: model.worker) }.controlSize(.small)
             }
             if model.loading { ProgressView("Preparing audio").controlSize(.small) }
         }
@@ -119,24 +130,33 @@ struct PassagePlayer: View {
         }
     }
 
+    private var plotKey: TimelineArtwork.Key? {
+        guard let mode = timelineDisplay.mode, let take = model.previewArtworkTakes.first else { return nil }
+        return TimelineArtwork.Key(take: take, mode: mode)
+    }
+
+    private var plotStatus: String? {
+        guard let key = plotKey, artwork.images[key] == nil, !artwork.unavailable.contains(key) else { return nil }
+        return key.mode == .waveform ? "Drawing waveform" : "Drawing spectrogram"
+    }
+
     private func previewScrubber(_ preview: PreviewPlaybackRange) -> some View {
         let selection = artworkSelection
         let mode = selection.mode
         let key = mode.flatMap { mode in selection.takes.first.map { TimelineArtwork.Key(take: $0, mode: mode) } }
         let image = key.flatMap { artwork.images[$0] }
-        let progress = key.flatMap { artwork.progress[$0] }
         let availability = mode == nil || image != nil ? nil :
             (key.map { artwork.unavailable.contains($0) } ?? true ? "Visualization unavailable" :
                 "Preparing \(mode?.rawValue ?? "audio")…")
         return TimelineScrubber(title: "Preview Position", duration: preview.duration,
                                 position: preview.elapsed(at: model.player.position), step: 0.25, display: mode,
                                 compact: compact, image: image, highlightedRange: nil, availability: availability,
-                                progress: progress, zoomResetID: model.passage) { model.seekPreview(to: $0) }
+                                zoomResetID: model.passage) { model.seekPreview(to: $0) }
     }
 
     private func prepareArtwork(_ selection: ArtworkSelection) {
         artwork.prepare(selection.takes, mode: selection.mode, allowsParallel: selection.allowsParallel,
-                        worker: model.worker)
+                        updating: selection.updating, worker: model.worker)
     }
 
     private var displayButtons: some View {
@@ -210,7 +230,7 @@ struct PassagePlayer: View {
             } else {
                 let title = model.comparison.map { $0.baseline == nil ? "Render A and B" : "Render B" } ?? "Render Preview"
                 Button(title) { model.requestPreview() }
-                    .disabled(!(model.comparison?.recipe ?? recording.recipe).isEnabled)
+                    .disabled(!model.livePreview && !(model.comparison?.recipe ?? recording.recipe).isEnabled)
             }
         }
         actions

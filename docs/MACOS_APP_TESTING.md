@@ -32,8 +32,8 @@ The default asset directory is `models/demucs-mlx-v1`. Set `AUDIO_REPAIR_DEMUCS`
 ## Show workflow
 
 1. Add audio or video and select its stereo track. Use the whole-show timeline to select a passage. Save timestamps you want to revisit.
-2. Select the repairs for that show and click **Render Preview**. Switch between **Original** and **Preview** during playback. Scrub or loop the passage. Switch between the scrubber, waveform, and spectrogram using the icons. Scroll over a plot to zoom around the pointer, and use **Reset Zoom** to return to the entire passage.
-3. Open **Compare Settings** from Playback Options to audition a second recipe. Render A and B, then use **Use B Settings** to copy B into the queued recipe. **Cancel Comparison** keeps the queued settings.
+2. Select the repairs for that show and click **Render Preview**. Edits to the active passage or repair settings refresh the preview automatically. Switch between **Original** and **Preview** while playing. Scrub or loop the passage and choose the scrubber, waveform, or spectrogram. The preview progress indicator also tracks the visible plot. Scroll over a plot to zoom around the pointer, and use **Reset Zoom** to return to the entire passage.
+3. Open **Compare Settings** from Playback Options to audition a second recipe. A retains the queued recipe and edits render B automatically. Use **Use B Settings** to copy the current B recipe into the queue. **Cancel Comparison** returns to A.
 4. Choose the delivery format and destination. **Delivery** offers 24-bit FLAC, floating-point WAV, or MKV video preservation. Use audio-only delivery if the inspector reports a video preservation blocker.
 5. Process included items. The export queue processes whole shows in sequence, with fresh analysis. Preview renders run separately and may wait for resources during an export.
 6. After export, compare **Original** and **Finished** at several timestamps. Finished playback uses the published file. If either file moved, use the appropriate **Locate** action. If alignment cannot be verified, each available side can play independently. Expand **Run Details** to see elapsed export time and peak worker RSS.
@@ -43,7 +43,7 @@ The default asset directory is `models/demucs-mlx-v1`. Set `AUDIO_REPAIR_DEMUCS`
 
 The processing order is Restore → Stem Balance → Balance → Auto EQ. The engine runs only enabled stages. Restore addresses codec damage. Stem Balance separates once per audio window and remixes the requested gains for Vocals, Drums, Bass, and Other. Each slider ranges from −12 to +12 dB and starts at +0 dB. Balance can run alone and can use a reference passage. Auto EQ includes de-essing where the detector finds an eligible event. Balance and Auto EQ each have five strength settings, with Regular as the default.
 
-Previews are passage-scale estimates. Listen to the real output after a whole-show run, especially when a repair depends on context. The worker's peak RSS includes memory resident in that process and excludes child processes and total system memory. [Recipe and stage definitions](../macOS/Sources/AudioRepairCore/Recording.swift)
+Previews are passage-scale estimates. The app retains temporary audio and measurements for reuse across edits during the session. A Restore toggle can change the processing rate, and activating or bypassing Stem Balance can change the surrounding audio the models see. Both can require a fresh passage decode. Listen to the real output after a whole-show run, especially when a repair depends on context. The worker's peak RSS includes memory resident in that process and excludes child processes and total system memory. [Recipe and stage definitions](../macOS/Sources/AudioRepairCore/Recording.swift)
 
 ## Run tests
 
