@@ -70,6 +70,15 @@ public struct Recipe: Codable, Hashable, Sendable {
     public var autoEQ = false
     public var balance = false
     public var stemBalance: StemBalanceAdjustment?
+    public var noiseReductionDB: Int?
+    public var manualEQ: [StageResults.Band]?
+    public static let noiseReductionRange = 1...12
+    public static let defaultNoiseReductionDB = 6
+    public static let defaultManualEQ = [120.0, 1_000.0, 6_000.0].map { StageResults.Band(frequency: $0, gain_db: 0, q: 1) }
+
+    public var activeManualEQ: [StageResults.Band] {
+        autoEQ ? [] : (manualEQ ?? []).filter { $0.gain_db != 0 }
+    }
     // Optional on disk and on the worker wire so existing recipes retain the Regular profile.
     public private(set) var balanceStrength: RepairStrength?
     public private(set) var autoEQStrength: RepairStrength?
@@ -85,7 +94,10 @@ public struct Recipe: Codable, Hashable, Sendable {
         guard let stemBalance, !stemBalance.isNeutral else { return nil }
         return stemBalance
     }
-    public var isEnabled: Bool { restore || activeStemBalance != nil || balance || autoEQ }
+    public var isEnabled: Bool { !processingOrder.isEmpty }
+    public var effectsScratchCopies: Int64 {
+        (autoEQ ? 2 : activeManualEQ.isEmpty ? 0 : 1) + (noiseReductionDB == nil ? 0 : 1)
+    }
     public var usesMachineLearning: Bool { restore || activeStemBalance != nil }
 
     public var processingOrder: [RepairStage] {
@@ -94,7 +106,9 @@ public struct Recipe: Codable, Hashable, Sendable {
             case .restore: restore
             case .stemBalance: activeStemBalance != nil
             case .balance: balance
+            case .noiseReduction: noiseReductionDB != nil
             case .autoEQ: autoEQ
+            case .manualEQ: !activeManualEQ.isEmpty
             }
         }
     }
@@ -137,11 +151,20 @@ public struct AudioTrack: Codable, Hashable, Identifiable, Sendable {
 }
 
 public struct Inspection: Codable, Hashable, Sendable {
+    static let videoStartWarning = "An audio stream starts at a different time than the video."
+    static let audioContinuityWarning = "The audio contains discontinuous or drifting presentation timestamps."
+    private static let legacyVideoTimingIssue = videoStartWarning + " Choose audio-only delivery."
+
     public let identity: MediaIdentity
     public let tracks: [AudioTrack]
     public let video: Bool
     public let videoIssue: String?
     public let hasAudio: Bool?
+    public let videoStartMismatch: Bool?
+
+    var hasVideoStartMismatch: Bool {
+        videoStartMismatch ?? (videoIssue == Self.legacyVideoTimingIssue)
+    }
 
     public var preferredTrack: AudioTrack? {
         let defaults = tracks.filter(\.default)
@@ -165,6 +188,12 @@ public struct StageResults: Codable, Hashable, Sendable {
         public let frequency: Double
         public let gain_db: Double
         public let q: Double
+
+        public init(frequency: Double, gain_db: Double, q: Double) {
+            self.frequency = frequency
+            self.gain_db = gain_db
+            self.q = q
+        }
     }
     public let restore: String
     public let device: String?
@@ -176,6 +205,9 @@ public struct StageResults: Codable, Hashable, Sendable {
     public let balancePeakDB: Double
     public let balanceReferenceUsed: Bool
     public internal(set) var stemBalance: StemBalanceAdjustment? = nil
+    public internal(set) var noiseReductionDB: Int? = nil
+    public internal(set) var noiseProfileUsed: Bool? = nil
+    public internal(set) var manualEQ: String? = nil
     public internal(set) var processingOrder: [RepairStage]? = nil
 }
 
@@ -201,6 +233,7 @@ public struct Receipt: Codable, Hashable, Sendable {
     public let tolerance: MediaTime
     public let stages: StageResults?
     public let runStats: RunStats?
+    public let videoTimestampsRepaired: Bool?
 }
 
 public struct SavedPassage: Codable, Hashable, Identifiable, Sendable {
@@ -221,9 +254,11 @@ public struct Recording: Codable, Hashable, Identifiable, Sendable {
     public var stream: Int?
     public var recipe: Recipe
     public var reference: SavedPassage?
+    public var noiseProfile: SavedPassage?
     public var passages: [SavedPassage] = []
     public var lastPassage = Passage(start: 0)
     public var delivery: Delivery = .flac
+    public var repairVideoTimestamps: Bool?
     public var output: String?
     public var allowAttenuation = true
     public var attempt: UUID?
@@ -235,7 +270,18 @@ public struct Recording: Codable, Hashable, Identifiable, Sendable {
 
     public var name: String { URL(fileURLWithPath: path).lastPathComponent }
     public var track: AudioTrack? { inspection?.tracks.first { $0.index == stream } }
+    public var noiseReference: Passage? { noiseProfile?.stream == stream ? noiseProfile?.range : nil }
     public var balanceReference: Passage? { reference?.stream == stream ? reference?.range : nil }
+
+    public var videoTimingWarning: String? {
+        guard delivery == .mkv else { return nil }
+        if inspection?.hasVideoStartMismatch == true { return Inspection.videoStartWarning }
+        return audioContinuityWarning
+    }
+
+    public var audioContinuityWarning: String? {
+        exportIssue == Inspection.audioContinuityWarning ? Inspection.audioContinuityWarning : nil
+    }
 
     public var blocker: String? {
         if let importIssue { return importIssue }
@@ -243,7 +289,10 @@ public struct Recording: Codable, Hashable, Identifiable, Sendable {
         guard let track else { return "No playable stereo track was found." }
         guard recipe.isEnabled else { return "Choose a repair to enable processing." }
         guard (track.duration?.seconds ?? 0) > 0 else { return "The show duration could not be established." }
-        if delivery == .mkv { return inspection?.videoIssue }
+        if delivery == .mkv {
+            if let issue = inspection?.videoIssue, inspection?.hasVideoStartMismatch != true { return issue }
+            if repairVideoTimestamps != true { return videoTimingWarning }
+        }
         return nil
     }
 

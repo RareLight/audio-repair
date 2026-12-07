@@ -5,6 +5,7 @@ struct RepairStrengthSlider: View {
     let title: String
     @Binding var amount: RepairStrength
     var preview: ((RepairStrength) -> Void)? = nil
+    @Environment(\.isEnabled) private var isEnabled
     @State private var draft: RepairStrength?
 
     var body: some View {
@@ -29,10 +30,19 @@ struct RepairStrengthSlider: View {
                 if editing { draft = amount }
                 else if let draft { self.draft = nil; amount = draft }
             }
+            .accessibilityIdentifier("repair-strength-\(title)")
             .accessibilityValue(shown.label)
-            .help("Choose how strongly \(title) corrects this recording. Regular is the default.")
+            .simultaneousGesture(TapGesture(count: 2).onEnded { reset() })
+            .accessibilityAction(named: Text("Reset to Minimum"), reset)
+            .help("Regular is the default. Double-click to set the strength to Min.")
         }
         .frame(maxWidth: 330, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func reset() {
+        guard isEnabled else { return }
+        draft = nil
+        amount = .minimum
     }
 }

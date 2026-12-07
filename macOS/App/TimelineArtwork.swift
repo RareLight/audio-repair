@@ -88,6 +88,18 @@ final class TimelineArtwork {
             }
             let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
             do {
+                #if DEBUG
+                if let path = ProcessInfo.processInfo.environment["AUDIO_REPAIR_TEST_PREVIEW_GATE"] {
+                    let gate = URL(fileURLWithPath: path, isDirectory: true)
+                    let hold = gate.appending(path: "hold-artwork")
+                    if FileManager.default.fileExists(atPath: hold.path) {
+                        try Data().write(to: gate.appending(path: "artwork-is-blocked"))
+                        while FileManager.default.fileExists(atPath: hold.path) {
+                            try await Task.sleep(for: .milliseconds(40))
+                        }
+                    }
+                }
+                #endif
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                         attributes: [.posixPermissions: 0o700])
                 defer { try? FileManager.default.removeItem(at: directory) }

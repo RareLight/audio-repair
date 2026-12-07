@@ -4,7 +4,7 @@ import os
 enum NativeDSP {
     static func render(
         _ dry: PCMSource, kept: Range<Int64>, recipe: Recipe, reference: (PCMSource, Range<Int64>)?,
-        directory: URL, progress: (String) throws -> Void,
+        noiseProfile: (PCMSource, Range<Int64>)? = nil, directory: URL, progress: (String) throws -> Void,
         cache: PreviewCache? = nil, restoreIdentity: String = "", stemIdentity: String = "",
         checkpoint: () throws -> Void = {},
         stemBalance: (PCMSource, PCMSource, StemBalanceAdjustment) throws -> PCMSource = { _, _, _ in
@@ -30,6 +30,21 @@ enum NativeDSP {
         }
         if cache == nil { _ = try measure("Input Scan") { try dry.scan() } }
         let rate = dry.format.rate
+        func applyEQ(_ bands: [StageResults.Band], to audio: PCMSource) throws -> PCMSource {
+            guard !bands.isEmpty else { return audio }
+            let bandKey = cache == nil ? "" : try PreviewCache.key(bands)
+            let (equalized, _) = try cachedAudio(["equalize", audio.url.path, bandKey]) {
+                try progress("Applying parametric EQ")
+                var filters = bands.map { PeakingFilter($0, rate: rate) }
+                let result = try measure("EQ Render") {
+                    try transform(audio, to: directory.appending(path: "equalized.pcm")) { _, buffer in
+                        PeakingFilter.apply(&filters, to: &buffer)
+                    }
+                }
+                return (result, true)
+            }
+            return equalized
+        }
         let keptKey = "\(kept.lowerBound):\(kept.upperBound)"
         var curve: BalanceCurve?
         var balancePeak = 0.0
@@ -56,6 +71,13 @@ enum NativeDSP {
         var device: String?
         var bands: [StageResults.Band] = []
         var events = 0
+        if !recipe.autoEQ, let manual = recipe.manualEQ {
+            guard manual.count <= Recipe.defaultManualEQ.count, manual.allSatisfy({
+                (20...22_000).contains($0.frequency) && (-12...12).contains($0.gain_db) && (0.1...12).contains($0.q)
+            }) else {
+                throw WorkerError.failed("Choose valid Manual EQ frequencies, gains and Q values.")
+            }
+        }
         let order = recipe.processingOrder
         for stage in order {
             try checkpoint()
@@ -91,6 +113,22 @@ enum NativeDSP {
                     return (result, true)
                 }
                 audio = balanced
+            case .noiseReduction:
+                guard let amount = recipe.noiseReductionDB else { throw WorkerError.protocolViolation }
+                let profileKey = noiseProfile.map { [$0.0.url.path, "\($0.1.lowerBound):\($0.1.upperBound)"] } ?? []
+                let (denoised, _) = try cachedAudio(["noise reduction", audio.url.path, String(amount)] + profileKey) {
+                    try progress("Reducing steady noise")
+                    let result = try measure("Noise Reduction") {
+                        try NoiseReduction.render(audio, amount: amount, profile: noiseProfile,
+                                                  tools: MediaTool(directory: directory))
+                    }
+                    try checkGrid(result, against: dry, stage: "Noise Reduction")
+                    return (result, true)
+                }
+                audio = denoised
+            case .manualEQ:
+                bands = recipe.activeManualEQ.filter { $0.frequency < Double(rate) / 2 }
+                audio = try applyEQ(bands, to: audio)
             case .autoEQ:
                 let strength = recipe.autoEQAmount
                 let evidence = try analysis(["tonal measurements", audio.url.path, keptKey]) {
@@ -98,20 +136,7 @@ enum NativeDSP {
                     return try measure("EQ Analysis") { try Equalizer.measurements(audio, in: kept) }
                 }
                 bands = Equalizer.bands(evidence, strength: strength)
-                if !bands.isEmpty {
-                    let bandKey = cache == nil ? "" : try PreviewCache.key(bands)
-                    let (equalized, _) = try cachedAudio(["equalize", audio.url.path, bandKey]) {
-                        try progress("Applying parametric EQ")
-                        var filters = bands.map { PeakingFilter($0, rate: rate) }
-                        let result = try measure("EQ Render") {
-                            try transform(audio, to: directory.appending(path: "equalized.pcm")) { _, buffer in
-                                PeakingFilter.apply(&filters, to: &buffer)
-                            }
-                        }
-                        return (result, true)
-                    }
-                    audio = equalized
-                }
+                audio = try applyEQ(bands, to: audio)
                 let deessKey = ["de-ess", audio.url.path, keptKey, String(strength.rawValue)]
                 if cache?.read(deessKey + ["unchanged"], as: Bool.self) != nil { continue }
                 let (deessed, count) = try cachedAudio(deessKey, retain: { $0 > 0 }) {
@@ -137,7 +162,10 @@ enum NativeDSP {
         let stages = StageResults(restore: recipe.restore ? "applied" : "off", device: device, autoEQ: eqResult,
                                   bands: bands, deessing: deessingResult, deessEvents: events, balance: balanceResult,
                                   balancePeakDB: balancePeak, balanceReferenceUsed: curve?.referenceUsed ?? false,
-                                  stemBalance: recipe.activeStemBalance, processingOrder: order)
+                                  stemBalance: recipe.activeStemBalance, noiseReductionDB: recipe.noiseReductionDB,
+                                  noiseProfileUsed: recipe.noiseReductionDB == nil ? nil : noiseProfile != nil,
+                                  manualEQ: recipe.activeManualEQ.isEmpty ? nil : bands.isEmpty ? "unavailable" : "applied",
+                                  processingOrder: order)
         return (audio, stages)
     }
 

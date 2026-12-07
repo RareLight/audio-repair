@@ -43,6 +43,27 @@ struct WorkerAndQueueTests {
         #expect(try JSONDecoder().decode(Recipe.self, from: old) == recipe)
     }
 
+    @Test func noiseReductionAndManualEQAreOptInAndRoundTrip() throws {
+        var recipe = try JSONDecoder().decode(Recipe.self, from: Data(#"{"restore":false,"autoEQ":false,"balance":false}"#.utf8))
+        #expect(recipe.noiseReductionDB == nil)
+        #expect(recipe.manualEQ == nil)
+        #expect(!recipe.isEnabled)
+        recipe.manualEQ = Recipe.defaultManualEQ
+        #expect(!recipe.isEnabled)
+        let band = StageResults.Band(frequency: 450, gain_db: -2.5, q: 1.8)
+        recipe.manualEQ?[1] = band
+        #expect(recipe.processingOrder == [.manualEQ])
+        recipe.noiseReductionDB = 6
+        #expect(recipe.processingOrder == [.noiseReduction, .manualEQ])
+        recipe.autoEQ = true
+        #expect(recipe.processingOrder == [.noiseReduction, .autoEQ])
+        let data = try JSONEncoder().encode(recipe)
+        var saved = try JSONDecoder().decode(Recipe.self, from: data)
+        #expect(saved == recipe)
+        saved.autoEQ = false
+        #expect(saved.activeManualEQ == [band])
+    }
+
     @Test func previewScrubbingStaysOnItsPCMGrid() throws {
         let range = try #require(PreviewPlaybackRange(start: 100, frames: 30 * 48_000, rate: 48_000))
         #expect(range.duration == 30)
@@ -62,6 +83,57 @@ struct WorkerAndQueueTests {
         #expect(recording.outputFolder(queueDestination: "/Batch Outputs").path == "/Custom Folder")
         recording.output = nil
         #expect(recording.outputFolder(queueDestination: "/Batch Outputs").path == "/Batch Outputs")
+    }
+
+    @Test func videoStartMismatchRequiresPerRecordingConsent() throws {
+        let decoder = JSONDecoder()
+        let inspection = try decoder.decode(Inspection.self, from: Data("""
+            {
+                "identity": {"device": 1, "inode": 2, "size": 3, "modified": 4},
+                "tracks": [
+                    {"index": 1, "codec": "ac3", "rate": 48000, "title": "", "default": true,
+                     "origin": {"numerator": 1, "denominator": 2},
+                     "duration": {"numerator": 60, "denominator": 1}, "chapters": []}
+                ],
+                "video": true,
+                "videoIssue": "An audio stream starts at a different time than the video. Choose audio-only delivery."
+            }
+            """.utf8))
+        var recording = Recording(path: "/Recordings/DVD.mkv", recipe: Recipe(restore: false, balance: true))
+        recording.inspection = inspection
+        recording.stream = 1
+        recording.delivery = .mkv
+        let encoder = JSONEncoder()
+        recording = try decoder.decode(Recording.self, from: encoder.encode(recording))
+        let warning = try #require(recording.videoTimingWarning)
+        #expect(recording.blocker == warning)
+        #expect(!recording.eligible)
+        #expect(WorkerRequest(.export, recording: recording).repairVideoTimestamps == nil)
+
+        recording.repairVideoTimestamps = true
+        let saved = try decoder.decode(Recording.self, from: encoder.encode(recording))
+        #expect(saved.videoTimingWarning == warning)
+        #expect(saved.eligible)
+        #expect(WorkerRequest(.export, recording: saved).repairVideoTimestamps == true)
+
+        recording.inspection = Inspection(identity: inspection.identity, tracks: inspection.tracks, video: true,
+                                          videoIssue: nil, hasAudio: true, videoStartMismatch: nil)
+        recording.repairVideoTimestamps = nil
+        recording.exportIssue = Inspection.audioContinuityWarning
+        #expect(recording.videoTimingWarning == Inspection.audioContinuityWarning)
+        #expect(!recording.eligible)
+        recording.repairVideoTimestamps = true
+        #expect(recording.eligible)
+
+        recording.inspection = Inspection(identity: inspection.identity, tracks: inspection.tracks, video: true,
+                                          videoIssue: "Unsupported video stream.", hasAudio: true,
+                                          videoStartMismatch: nil)
+        recording.exportIssue = nil
+        #expect(recording.videoTimingWarning == nil)
+        #expect(!recording.eligible)
+        #expect(recording.blocker == "Unsupported video stream.")
+        recording.delivery = .flac
+        #expect(recording.eligible)
     }
 
     @Test("The worker uses its own Metal environment and preserves the tool search path")
@@ -253,6 +325,40 @@ struct WorkerAndQueueTests {
         let reopened = try #require(store.load().recordings.first?.receipt)
         #expect(reopened.runStats?.elapsedSeconds == (includeStats ? 12.5 : nil))
         #expect(reopened.runStats?.peakWorkerRSSBytes == (includeStats ? 268_435_456 : nil))
+    }
+
+    @Test("Publication refuses to replace a file and recovers after either atomic install",
+          arguments: PublicationMethod.allCases)
+    func publicationInstall(_ method: PublicationMethod) throws {
+        let folder = try makeScratch(in: FileManager.default.temporaryDirectory, prefix: "publication-test-")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let scratch = try makeScratch(in: folder, prefix: ".audio-repair-")
+        let staged = scratch.appending(path: "staged.mkv")
+        let output = folder.appending(path: "output.mkv")
+        let contents = Data("verified output".utf8)
+        try contents.write(to: staged)
+        let occupied = Data("existing file".utf8)
+        try occupied.write(to: output)
+        #expect(throws: POSIXError(.EEXIST)) { try method.install(staged, at: output) }
+        #expect(try Data(contentsOf: output) == occupied)
+        #expect(try Data(contentsOf: staged) == contents)
+        try FileManager.default.removeItem(at: output)
+
+        let identity = try fileIdentity(staged)
+        let zero = MediaTime(frame: 0, rate: 1)
+        let receipt = Receipt(path: output.path, identity: identity, sha256: try fileDigest(staged), stream: 1,
+                              sourceStream: 1, sourceIdentity: identity, sourceOrigin: zero, origin: zero,
+                              frames: 48_000, rate: 48_000, gain: 1, aligned: true, tolerance: zero,
+                              stages: nil, runStats: nil, videoTimestampsRepaired: true)
+        let job = UUID()
+        let attempt = UUID()
+        let publication = Publication(path: folder.appending(path: "publication.json"))
+        try publication.save(PublicationRecord(job: job, attempt: attempt, scratch: scratch.path,
+                                               method: method, staged: staged.path, receipt: receipt))
+        try method.install(staged, at: output)
+        #expect(try publication.recover(job: job, attempt: attempt) == receipt)
+        #expect(!existingEntry(scratch))
+        #expect(try Data(contentsOf: output) == contents)
     }
 
     @Test("Cancellation terminates the worker's owned descendant group")

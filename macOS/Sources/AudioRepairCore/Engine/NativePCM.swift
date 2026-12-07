@@ -125,7 +125,12 @@ extension MediaSource {
     ) throws -> PCMSource {
         let format = try PCMFormat(rate: rate)
         var args = MediaTool.ffmpeg + MediaTool.input + ["-i", url.path, "-map", "0:\(track.index)"]
-        if let span, span.discardTail { args += ["-af", "atrim=end_sample=\(span.frames)"] }
+        var filters: [String] = []
+        if let span {
+            if span.discardTail { filters.append("atrim=end_sample=\(span.frames)") }
+            if span.rebuildTimestamps { filters.append(MediaTiming.sampleClockFilter) }
+        }
+        if !filters.isEmpty { args += ["-af", filters.joined(separator: ",")] }
         args += ["-ar", String(rate), "-c:a", "pcm_f32le", "-f", "f32le", output.path]
         _ = try tools.run("ffmpeg", args)
         let pcm = try PCMSource(output, format: format)

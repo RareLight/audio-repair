@@ -4,13 +4,14 @@ import SwiftUI
 struct StemGainControls: View {
     @Binding var adjustment: StemBalanceAdjustment?
     var preview: ((StemBalanceAdjustment?) -> Void)? = nil
+    @Environment(\.isEnabled) private var isEnabled
     @State private var draft: StemBalanceAdjustment?
     @State private var expanded = false
 
     private var shown: StemBalanceAdjustment { draft ?? adjustment ?? StemBalanceAdjustment() }
 
     var body: some View {
-        DisclosureGroup(isExpanded: $expanded) {
+        DisclosureGroup(isExpanded: $expanded.withoutExpansionAnimation) {
             VStack(alignment: .leading, spacing: 6) {
                 gainSliders
                 Button("Reset Gains", action: reset)
@@ -33,7 +34,7 @@ struct StemGainControls: View {
         .help("Stem gains are applied together in one Demucs pass.")
         .controlSize(.small)
         .font(.callout)
-        .instantDisclosure(expanded)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var gainSliders: some View {
@@ -45,9 +46,12 @@ struct StemGainControls: View {
                         Text("\(stem.label) gain")
                     }
                     .labelsHidden()
+                    .accessibilityIdentifier("stem-gain-\(stem.rawValue)")
                     .accessibilityValue(Text(StemBalanceAdjustment.gainLabel(shown[stem])))
+                    .simultaneousGesture(TapGesture(count: 2).onEnded { reset(stem) })
+                    .accessibilityAction(named: Text("Reset to 0 dB")) { reset(stem) }
                     .frame(minWidth: 100, idealWidth: 180, maxWidth: 240, alignment: .leading)
-                    .help("Adjust the estimated \(stem.rawValue) stem. +0 dB leaves it at its original level.")
+                    .help("Adjust the estimated \(stem.rawValue) stem. Double-click to return to +0 dB.")
                     Text(StemBalanceAdjustment.gainLabel(shown[stem]))
                         .monospacedDigit()
                         .frame(width: 52, alignment: .trailing)
@@ -86,6 +90,14 @@ struct StemGainControls: View {
     private func reset() {
         draft = nil
         commit(StemBalanceAdjustment())
+    }
+
+    private func reset(_ stem: StemBalanceAdjustment.Stem) {
+        guard isEnabled else { return }
+        var gains = shown
+        gains[stem] = 0
+        draft = nil
+        commit(gains)
     }
 
     private func commit(_ gains: StemBalanceAdjustment) {

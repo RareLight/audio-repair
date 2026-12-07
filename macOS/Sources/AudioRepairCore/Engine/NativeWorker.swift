@@ -54,23 +54,30 @@ struct RequestWorker {
             }
             let receipt = try Publication(path: URL(fileURLWithPath: path)).recover(job: job, attempt: attempt)
             try emit(.result) { $0.receipt = receipt }
-        case .inspect, .preview, .listen, .visualize:
+        case .inspect, .preview, .listen, .visualize, .findNoiseProfiles, .reviewNoiseProfile:
             let cache = request.cache.map { URL(fileURLWithPath: $0, isDirectory: true) }
             let folder = cache ?? temporaryRoot
             let scratch = try makeScratch(in: folder, prefix: "audio-repair-work-")
             defer { try? FileManager.default.removeItem(at: scratch) }
             let tools = MediaTool(directory: scratch)
-            if request.operation == .inspect {
+            switch request.operation {
+            case .inspect:
                 try inspect(tools: tools)
-            } else if let cache {
-                if request.operation == .preview {
-                    try preview(cache: cache, tools: tools)
-                } else if request.operation == .visualize {
-                    try visualize(cache: cache, tools: tools)
-                } else {
-                    try listen(cache: cache, tools: tools)
-                }
-            } else {
+            case .findNoiseProfiles:
+                try findNoiseProfiles(tools: tools)
+            case .preview:
+                guard let cache else { throw WorkerError.protocolViolation }
+                try preview(cache: cache, tools: tools)
+            case .visualize:
+                guard let cache else { throw WorkerError.protocolViolation }
+                try visualize(cache: cache, tools: tools)
+            case .listen:
+                guard let cache else { throw WorkerError.protocolViolation }
+                try listen(cache: cache, tools: tools)
+            case .reviewNoiseProfile:
+                guard let cache else { throw WorkerError.protocolViolation }
+                try reviewNoiseProfile(cache: cache, tools: tools)
+            case .export, .recover:
                 throw WorkerError.protocolViolation
             }
         }
@@ -113,15 +120,22 @@ struct RequestWorker {
                                      origin: origin, duration: duration, chapters: chapters))
         }
         var problem: String?
+        var videoStartMismatch: Bool?
         if media.inventory.video {
-            do { try media.validatePreservation(tools: tools) }
-            catch { problem = error.localizedDescription }
+            do {
+                let timing = try media.preservationTiming(tools: tools)
+                if !timing.audioCorrections.isEmpty {
+                    videoStartMismatch = true
+                    problem = Inspection.videoStartWarning
+                }
+            } catch { problem = error.localizedDescription }
         }
         guard try fileIdentity(url) == identity else {
             throw WorkerError.failed("The recording changed during inspection.")
         }
         let inventory = Inspection(identity: identity, tracks: tracks, video: media.inventory.video, videoIssue: problem,
-                                   hasAudio: media.inventory.streams.contains { $0.codec_type == "audio" })
+                                   hasAudio: media.inventory.streams.contains { $0.codec_type == "audio" },
+                                   videoStartMismatch: videoStartMismatch)
         try emit(.result) { $0.inspection = inventory }
     }
 
@@ -137,31 +151,56 @@ struct RequestWorker {
     }
 
     func reference(
-        _ media: MediaSource, _ track: MediaStream, origin: MediaTime, rate: Int, tools: MediaTool
+        _ media: MediaSource, _ track: MediaStream, origin: MediaTime, rate: Int, tools: MediaTool,
+        rebuiltSource: PCMSource? = nil
     ) throws -> (PCMSource, Range<Int64>)? {
         guard request.recipe?.balance == true, let reference = request.reference else { return nil }
         guard (3...120).contains(reference.duration.seconds) else {
             throw WorkerError.failed("A centered reference must be 3–120 seconds.")
         }
-        let part = try media.decode(track, origin: origin, passage: reference, rate: rate, contextSeconds: 1,
-                                    to: tools.directory.appending(path: "reference.pcm"), tools: tools)
+        let part = try rebuiltSource.map { try passageOnSampleClock(reference, in: $0) }
+            ?? media.decode(track, origin: origin, passage: reference, rate: rate, contextSeconds: 1,
+                            to: tools.directory.appending(path: "reference.pcm"), tools: tools)
         let expected = try MediaTiming.ceil(reference.duration, at: rate)
         guard (Int64(part.kept.count) - expected).magnitude <= 1 else {
             throw WorkerError.failed("The balance reference is not fully contained in the audio track.")
         }
-        _ = try part.pcm.scan()
+        _ = try part.pcm.scan(rebuiltSource == nil ? nil : part.kept)
         return (part.pcm, part.kept)
+    }
+
+    func decodeNoiseProfile(_ media: MediaSource, _ track: MediaStream, origin: MediaTime, rate: Int,
+                            tools: MediaTool, rebuiltSource: PCMSource? = nil) throws -> (PCMSource, Range<Int64>)? {
+        guard request.recipe?.noiseReductionDB != nil, let interval = request.noiseProfile else { return nil }
+        try NoiseReduction.validateProfile(interval)
+        try progress("Decoding noise profile")
+        let part = try rebuiltSource.map { try passageOnSampleClock(interval, in: $0) }
+            ?? media.decode(track, origin: origin, passage: interval, rate: rate, contextSeconds: 0,
+                            to: tools.directory.appending(path: "noise-profile.pcm"), tools: tools)
+        try NoiseReduction.validateProfile(part, interval: interval, rate: rate)
+        return (part.pcm, part.kept)
+    }
+
+    private func passageOnSampleClock(_ passage: Passage, in source: PCMSource) throws -> DecodedPassage {
+        let rate = source.format.rate
+        let start = try MediaTiming.ceil(passage.start, at: rate)
+        let end = try MediaTiming.ceil(MediaTiming.add(passage.start, passage.duration), at: rate)
+        let upper = min(source.frames, end)
+        guard start >= 0, upper > start else {
+            throw WorkerError.failed("The saved passage is outside the rebuilt audio timeline.")
+        }
+        return DecodedPassage(pcm: source, kept: start..<upper, relativeStart: .init(frame: start, rate: rate))
     }
 
     func render(
         _ decoded: PCMSource, kept: Range<Int64>, recipe: Recipe, reference: (PCMSource, Range<Int64>)?,
-        tools: MediaTool, checkpoints: PreviewCache? = nil, restoreIdentity: String = "",
+        noiseProfile: (PCMSource, Range<Int64>)? = nil, tools: MediaTool, checkpoints: PreviewCache? = nil, restoreIdentity: String = "",
         stemIdentity: String = "", checkpoint: () throws -> Void = {}
     ) throws -> (PCMSource, StageResults) {
         let interval = signpost.beginInterval("DSP")
         defer { signpost.endInterval("DSP", interval) }
         return try NativeDSP.render(decoded, kept: kept, recipe: recipe, reference: reference,
-                                    directory: tools.directory, progress: progress,
+                                    noiseProfile: noiseProfile, directory: tools.directory, progress: progress,
                                     cache: checkpoints, restoreIdentity: restoreIdentity, stemIdentity: stemIdentity,
                                     checkpoint: checkpoint,
                                     stemBalance: {
@@ -189,11 +228,12 @@ struct RequestWorker {
                                        scratch: tools.directory)
         let duration = Int64(min(120, max(0, passage.duration.seconds.isFinite ? passage.duration.seconds : 0)).rounded(.up))
         let frames = (duration + Int64(2 * context)) * Int64(rate)
-        let copies: Int64 = 2 + (recipe.restore ? 1 : 0) + (recipe.balance ? 1 : 0) + (recipe.autoEQ ? 2 : 0)
+        let copies: Int64 = 2 + (recipe.restore ? 1 : 0) + (recipe.balance ? 1 : 0) + recipe.effectsScratchCopies
         let stemScratch = recipe.activeStemBalance == nil ? 0 : (duration + Int64(2 * context)) * 44_100 * 8 * 7
         let referenceScratch = recipe.balance && request.reference != nil ? Int64(rate) * 122 * 8 : 0
+        let profileScratch = recipe.noiseReductionDB != nil && request.noiseProfile != nil ? Int64(rate) * 3 * 8 : 0
         let listeningScratch = duration * Int64(min(768_000, max(0, listeningRate))) * 8 * 4
-        checkpoints?.reserveScratch(bytes: frames * 8 * copies + stemScratch + referenceScratch + listeningScratch)
+        checkpoints?.reserveScratch(bytes: frames * 8 * copies + stemScratch + referenceScratch + profileScratch + listeningScratch)
         let environment = ProcessInfo.processInfo.environment
         let mediaAssets = try ["ffmpeg", "ffprobe"].map {
             let path = try tools.toolPath($0)
@@ -205,12 +245,12 @@ struct RequestWorker {
         func checkpoint() throws {
             if existingEntry(cache.appending(path: "superseded")) { throw CancellationError() }
         }
-        func decode(_ interval: Passage, context: Int, name: String, reference: Bool = false) throws -> DecodedPassage {
+        func decode(_ interval: Passage, context: Int, name: String, message: String) throws -> DecodedPassage {
             let produce = {
-                try progress(reference ? "Decoding balance reference" : "Decoding passage")
+                try progress(message)
                 let part = try media.decode(track, origin: origin, passage: interval, rate: rate, contextSeconds: context,
                                             to: tools.directory.appending(path: name + ".pcm"), tools: tools)
-                if reference {
+                if name == "reference" {
                     let expected = try MediaTiming.ceil(interval.duration, at: rate)
                     guard (Int64(part.kept.count) - expected).magnitude <= 1 else {
                         throw WorkerError.failed("The balance reference is not fully contained in the audio track.")
@@ -223,7 +263,7 @@ struct RequestWorker {
                 return (part.pcm, PassageGrid(kept: part.kept, relativeStart: part.relativeStart))
             }
             let key = ["decode", mediaKey, sourceKey, String(track.index), originKey, String(rate),
-                       try PreviewCache.key(interval), String(context), String(reference)]
+                       try PreviewCache.key(interval), String(context), name]
             let (audio, grid) = if let checkpoints {
                 try checkpoints.audio(key, PassageGrid.self, produce: produce)
             } else {
@@ -232,7 +272,7 @@ struct RequestWorker {
             return DecodedPassage(pcm: audio, kept: grid.kept, relativeStart: grid.relativeStart)
         }
 
-        let decoded = try decode(passage, context: context, name: "dry")
+        let decoded = try decode(passage, context: context, name: "dry", message: "Decoding passage")
         try checkpoint()
         func take(_ pcm: PCMSource, name: String, original: Bool) throws -> AudioTake {
             let key = ["audition", mediaKey, pcm.url.path, String(listeningRate),
@@ -260,15 +300,24 @@ struct RequestWorker {
             guard (3...120).contains(interval.duration.seconds) else {
                 throw WorkerError.failed("A centered reference must be 3–120 seconds.")
             }
-            let part = try decode(interval, context: 1, name: "reference", reference: true)
+            let part = try decode(interval, context: 1, name: "reference", message: "Decoding balance reference")
             ref = (part.pcm, part.kept)
         } else {
             ref = nil
         }
+        let noiseProfile: (PCMSource, Range<Int64>)?
+        if recipe.noiseReductionDB != nil, let interval = request.noiseProfile {
+            try NoiseReduction.validateProfile(interval)
+            let part = try decode(interval, context: 0, name: "noise-profile", message: "Decoding noise profile")
+            try NoiseReduction.validateProfile(part, interval: interval, rate: rate)
+            noiseProfile = (part.pcm, part.kept)
+        } else {
+            noiseProfile = nil
+        }
         let restoreKey = recipe.restore ? try PreviewCache.key(PreviewEngineIdentity.assets(at: environment[ApolloCoreML.environmentKey], model: .restore)) : ""
         let stemKey = recipe.activeStemBalance != nil ? try PreviewCache.key(PreviewEngineIdentity.assets(at: environment[DemucsAssets.environmentKey], model: .stemBalance)) : ""
         let (processed, stages) = try render(decoded.pcm, kept: decoded.kept, recipe: recipe, reference: ref,
-                                             tools: tools, checkpoints: checkpoints,
+                                             noiseProfile: noiseProfile, tools: tools, checkpoints: checkpoints,
                                              restoreIdentity: restoreKey, stemIdentity: stemKey, checkpoint: checkpoint)
         let candidate: AudioTake
         if processed.url == decoded.pcm.url, checkpoints != nil {
@@ -289,6 +338,78 @@ struct RequestWorker {
         try emit(.result) {
             $0.stages = stages
             $0.originalLoudness = original.loudness
+        }
+    }
+
+    private func findNoiseProfiles(tools: MediaTool) throws {
+        let (media, track, origin) = try source(tools: tools)
+        let duration: MediaTime
+        if let length = track.length {
+            duration = length
+        } else if let length = MediaTiming.fraction(media.inventory.format.duration) {
+            duration = try MediaTiming.add(MediaTiming.add(media.inventory.start, length), origin, subtract: true)
+        } else {
+            throw WorkerError.failed("The audio track length is unavailable for noise-profile search.")
+        }
+        let rate = min(track.rate, 16_000)
+        var search = NoiseProfileSearch()
+        var start = 0.0
+        while duration.seconds - start >= Double(NoiseProfileSearch.seconds) {
+            try emit(.progress) {
+                $0.message = "Searching for steady noise"
+                $0.fraction = start / duration.seconds
+            }
+            let remaining = duration.seconds - start
+            let length = min(remaining, 62)
+            let temporary = tools.directory.appending(path: "noise-search.pcm")
+            let decoded = try media.decode(track, origin: origin, passage: Passage(start: start, duration: length), rate: rate,
+                                           contextSeconds: 0, to: temporary, tools: tools)
+            try search.scan(decoded)
+            try FileManager.default.removeItem(at: temporary)
+            if length == remaining || decoded.relativeStart.seconds + Double(decoded.kept.count) / Double(rate) < start + length - 0.05 {
+                break
+            }
+            start += 60
+        }
+        guard try fileIdentity(media.url) == request.identity else {
+            throw WorkerError.failed("The recording changed during noise-profile search.")
+        }
+        try emit(.result) { $0.noiseProfiles = search.suggestions }
+    }
+
+    private func reviewNoiseProfile(cache: URL, tools: MediaTool) throws {
+        guard let interval = request.passage, (0.05...10).contains(interval.duration.seconds),
+              let amount = request.recipe?.noiseReductionDB else { throw WorkerError.protocolViolation }
+        let (media, track, origin) = try source(tools: tools)
+        let rate = request.recipe?.restore == true ? 44_100 : track.rate
+        guard let profile = try decodeNoiseProfile(media, track, origin: origin, rate: rate, tools: tools) else {
+            throw WorkerError.protocolViolation
+        }
+        let dry = try media.decode(track, origin: origin, passage: interval, rate: rate, contextSeconds: 1,
+                                   to: tools.directory.appending(path: "review.pcm"), tools: tools)
+        try progress("Preparing the noise-reduction audition")
+        let wet = try NoiseReduction.render(dry.pcm, amount: amount, profile: profile, tools: tools)
+        guard wet.frames == dry.pcm.frames else { throw WorkerError.protocolViolation }
+        let writer = try PCMWriter(tools.directory.appending(path: "removed-noise.pcm"), format: dry.pcm.format)
+        try dry.pcm.forBlocks(in: 0..<dry.pcm.frames) { range, original in
+            let filtered = try wet.read(range)
+            try writer.append(zip(original, filtered).map { $0.0 - $0.1 })
+        }
+        let residue = try writer.finish(expecting: dry.pcm.frames)
+        func take(_ sound: PCMSource, name: String) throws -> AudioTake {
+            try audition(sound, in: dry.kept, start: dry.relativeStart, rate: min(rate, 48_000),
+                         name: name, cache: cache, tools: tools, measure: false)
+        }
+        let original = try take(dry.pcm, name: "original")
+        let candidate = try take(wet, name: "filtered")
+        let removed = try take(residue, name: "removed")
+        guard try fileIdentity(media.url) == request.identity else {
+            throw WorkerError.failed("The recording changed while preparing the audition.")
+        }
+        try emit(.result) {
+            $0.original = original
+            $0.candidate = candidate
+            $0.noiseResidue = removed
         }
     }
 

@@ -62,6 +62,7 @@ final class RepairModel {
         let passage: Passage
         let recipe: Recipe
         let reference: Passage?
+        let noiseProfile: Passage?
         let listeningRate: Int?
     }
 
@@ -91,6 +92,10 @@ final class RepairModel {
     @ObservationIgnored private var runningPreview: PreviewRequest?
     @ObservationIgnored private var runningDirectory: URL?
     @ObservationIgnored private var sliderUpdate: Task<Void, Never>?
+    @ObservationIgnored private var showScrubTask: Task<Void, Never>?
+    @ObservationIgnored private var scrubTarget: Double?
+    private var isScrubbingShow = false
+    private var listeningWhilePreviewUpdates = false
     private var draftRecipe: Recipe?
     private(set) var livePreview = false
     @ObservationIgnored private var previewToken = UUID()
@@ -145,7 +150,7 @@ final class RepairModel {
         return !matches(pinned, recipe: draftRecipe ?? item.recipe, item: item)
     }
     var previewPlaybackRange: PreviewPlaybackRange? {
-        guard isAuditioningPreview else { return nil }
+        guard isAuditioningPreview, !listeningWhilePreviewUpdates else { return nil }
         return block?.previewRange(for: desiredSide)
     }
     var previewArtworkTakes: [AudioTake] {
@@ -409,7 +414,10 @@ final class RepairModel {
     func setLength(_ length: Double) {
         guard let id = queue.selected else { return }
         let playing = playbackRequested
-        guard !changePassage(id, to: Passage(start: passage.start, duration: length)) else { return }
+        if changePassage(id, to: Passage(start: passage.start, duration: length)) {
+            refreshPreview()
+            return
+        }
         seek(passage.start.seconds, play: playing, preservePassage: true)
     }
 
@@ -428,10 +436,14 @@ final class RepairModel {
     }
 
     func choosePassage(_ passage: Passage) {
-        guard let id = queue.selected else { return }
+        guard let item = selected else { return }
         let playing = playbackRequested
-        guard !changePassage(id, to: passage) else { return }
-        seek(passage.start.seconds, play: playing, preservePassage: true)
+        if changePassage(item.id, to: passage) {
+            startLiveSource(item, at: passage.start.seconds, play: playing)
+            refreshPreview()
+        } else {
+            seek(passage.start.seconds, play: playing, preservePassage: true)
+        }
     }
 
     private func changePassage(_ id: UUID, to passage: Passage) -> Bool {
@@ -440,7 +452,6 @@ final class RepairModel {
         if livePreview, selected?.receipt == nil {
             comparison?.baseline = nil
             comparison?.candidate = nil
-            refreshPreview()
             return true
         }
         if isAuditioningPreview { desiredSide = .original }
@@ -461,6 +472,35 @@ final class RepairModel {
     func clearReference() {
         guard let id = queue.selected else { return }
         edit(id) { $0.reference = nil }
+        refreshPreview()
+    }
+
+    func pinNoiseProfile() {
+        guard let item = selected, let track = item.track else { return }
+        let remaining = (track.duration?.seconds ?? 0) - passage.start.seconds
+        let duration = min(3, passage.duration.seconds, remaining)
+        guard duration >= 0.6 else {
+            listeningIssue = "Choose at least 0.6 seconds of noise-only audio within the track."
+            return
+        }
+        let profile = Passage(start: passage.start, duration: duration)
+        edit(item.id) { $0.noiseProfile = SavedPassage(stream: track.index, range: profile) }
+        refreshPreview()
+    }
+
+    func applyNoiseProfile(_ range: Passage, to recording: Recording) -> Bool {
+        guard let item = selected, item.id == recording.id, let stream = item.stream, stream == recording.stream,
+              let identity = item.inspection?.identity, identity == recording.inspection?.identity,
+              item.receipt == nil, item.attempt == nil, !frozen.contains(item.id),
+              (try? worker.validatePreviewSource(item.path, identity: identity)) != nil else { return false }
+        edit(item.id) { $0.noiseProfile = SavedPassage(stream: stream, range: range) }
+        refreshPreview()
+        return true
+    }
+
+    func clearNoiseProfile() {
+        guard let id = queue.selected else { return }
+        edit(id) { $0.noiseProfile = nil }
         refreshPreview()
     }
 
@@ -688,7 +728,7 @@ final class RepairModel {
         let seconds = export.track?.duration?.seconds ?? 0
         let rate = export.recipe.restore ? 44_100 : (export.track?.rate ?? 48_000)
         let hasStemBalance = export.recipe.activeStemBalance != nil
-        let copies = (export.delivery == .mkv ? 4 : 3) + (export.recipe.autoEQ ? 2 : 0)
+        let copies = (export.delivery == .mkv ? 4 : 3) + Int(export.recipe.effectsScratchCopies)
             + (export.recipe.balance ? 1 : 0) + (hasStemBalance ? 2 : 0)
         let videoBytes = export.delivery == .mkv ? Double(export.inspection?.identity.size ?? 0) : 0
         let modelScratch = hasStemBalance && rate != 44_100 ? 2 * 44_100.0 * 8 * seconds : 0
@@ -721,13 +761,16 @@ final class RepairModel {
         effective.stemBalance = recipe.activeStemBalance
         if !recipe.balance { effective.balanceAmount = .regular }
         if !recipe.autoEQ { effective.autoEQAmount = .regular }
+        let bands = recipe.activeManualEQ
+        effective.manualEQ = bands.isEmpty ? nil : bands
         return effective
     }
 
     private func matches(_ trial: Trial, recipe: Recipe, item: Recording) -> Bool {
         trial.key.recipe == effectiveRecipe(recipe) && trial.key.passage == passage &&
             trial.key.source == item.inspection?.identity && trial.key.stream == item.stream &&
-            trial.key.reference == (recipe.balance ? item.balanceReference : nil)
+            trial.key.reference == (recipe.balance ? item.balanceReference : nil) &&
+            trial.key.noiseProfile == (recipe.noiseReductionDB == nil ? nil : item.noiseReference)
     }
 
     func requestPreview() {
@@ -737,7 +780,7 @@ final class RepairModel {
     }
 
     private func refreshPreview(force: Bool = false) {
-        guard livePreview, let item = selected, item.receipt == nil else { return }
+        guard livePreview, !isScrubbingShow, let item = selected, item.receipt == nil else { return }
         let take: ComparisonTake? = comparison.map { $0.baseline == nil ? .baseline : .candidate }
         enqueuePreview(for: item, take: take, force: force)
         tryPendingPreview()
@@ -756,6 +799,7 @@ final class RepairModel {
         let rate = take == .candidate ? comparison?.baseline?.processed.rate : nil
         let key = PreviewKey(engine: engine, source: identity, stream: stream, passage: passage,
                              recipe: item.recipe, reference: item.recipe.balance ? item.balanceReference : nil,
+                             noiseProfile: item.recipe.noiseReductionDB == nil ? nil : item.noiseReference,
                              listeningRate: rate == (item.recipe.restore ? 44_100 : item.track?.rate) ? nil : rate)
         if pending?.key == key, pending?.comparisonTake == take { return }
         if previewToken == runningToken, runningPreview?.key == key, runningPreview?.comparisonTake == take { return }
@@ -851,6 +895,19 @@ final class RepairModel {
                 request.cache = root.path
                 request.previewCheckpoints = auditionRoot.appending(path: "checkpoints").path
                 request.rate = next.key.listeningRate
+                #if DEBUG
+                // A UI regression test holds only the repair render while the Original reader runs.
+                if let path = ProcessInfo.processInfo.environment["AUDIO_REPAIR_TEST_PREVIEW_GATE"] {
+                    let directory = URL(fileURLWithPath: path, isDirectory: true)
+                    let hold = directory.appending(path: "hold-preview")
+                    if FileManager.default.fileExists(atPath: hold.path) {
+                        try Data().write(to: directory.appending(path: "preview-is-blocked"))
+                        while FileManager.default.fileExists(atPath: hold.path) {
+                            try await Task.sleep(for: .milliseconds(40))
+                        }
+                    }
+                }
+                #endif
                 let prepared = PreviewEvents()
                 let final = try await client.run(request) { [weak self] event in
                     prepared.append(event)
@@ -932,7 +989,7 @@ final class RepairModel {
         case .baseline:
             guard comparison != nil else { return }
             comparison?.baseline = trial
-            presentComparison(reposition: true)
+            presentComparison(reposition: !listeningWhilePreviewUpdates)
             if let item = selected {
                 runningPreview = nil
                 enqueuePreview(for: item, take: .candidate)
@@ -1010,8 +1067,10 @@ final class RepairModel {
         guard let range = next.previewRange(for: desiredSide) else { return }
         releaseEarlyOriginal()
         isPrefetching = false
-        let time = !reposition && (range.start..<(range.start + range.duration)).contains(player.position)
+        let time = (!reposition || listeningWhilePreviewUpdates) &&
+            (range.start..<(range.start + range.duration)).contains(player.position)
             ? player.position : range.start
+        listeningWhilePreviewUpdates = false
         block = next
         listeningIssue = next.issue
         loadPreview(next, at: time, play: playbackRequested)
@@ -1091,12 +1150,47 @@ final class RepairModel {
         }
     }
 
+    func scrubWholeShow(to time: Double) {
+        guard livePreview, !isQuitting, let item = selected, item.receipt == nil, item.track != nil,
+              duration > 0, time.isFinite else { return }
+        if !isScrubbingShow {
+            isScrubbingShow = true
+            cancelPreview()
+            comparison?.baseline = nil
+            comparison?.candidate = nil
+        }
+        scrubTarget = min(max(0, time), max(0, duration - 0.05))
+        guard showScrubTask == nil else { return }
+        showScrubTask = Task {
+            do {
+                try await Task.sleep(for: .milliseconds(100))
+                guard selected?.id == item.id, let target = scrubTarget else { return }
+                showScrubTask = nil
+                startLiveSource(item, at: target, play: playbackRequested)
+            } catch {}
+        }
+    }
+
+    private func startLiveSource(_ item: Recording, at target: Double, play: Bool) {
+        // Cancel the previous audio read, while a separate worker prepares the updated repair.
+        clearListening(resetSide: false, preserveShowScrub: true)
+        listeningWhilePreviewUpdates = true
+        player.stop(position: target)
+        readBlock(item, start: MediaTime(seconds: target), append: false, play: play)
+    }
+
     func seek(_ time: Double, play: Bool = false, preservePassage: Bool = false) {
-        guard !isQuitting, let item = selected, item.track != nil, duration > 0 else { return }
+        guard !isQuitting, let item = selected, item.track != nil, duration > 0, time.isFinite else { return }
         let target = min(max(0, time), max(0, duration - 0.05))
         if !preservePassage {
-            if changePassage(item.id, to: Passage(start: target, duration: passage.duration.seconds)) {
-                if play != playbackRequested { togglePlay() }
+            let wasScrubbing = isScrubbingShow
+            showScrubTask?.cancel()
+            showScrubTask = nil
+            scrubTarget = nil
+            isScrubbingShow = false
+            if changePassage(item.id, to: Passage(start: target, duration: passage.duration.seconds)) || wasScrubbing {
+                startLiveSource(item, at: target, play: play)
+                refreshPreview()
                 return
             }
         }
@@ -1113,6 +1207,7 @@ final class RepairModel {
         let token = UUID()
         listenToken = token
         listenTask?.cancel()
+        loading = false
         pendingPreviewSeekPlay = play
         listenTask = Task {
             defer {
@@ -1133,7 +1228,14 @@ final class RepairModel {
         }
     }
 
-    private func clearListening(resetSide: Bool = true) {
+    private func clearListening(resetSide: Bool = true, preserveShowScrub: Bool = false) {
+        if !preserveShowScrub {
+            showScrubTask?.cancel()
+            showScrubTask = nil
+            scrubTarget = nil
+            isScrubbingShow = false
+        }
+        listeningWhilePreviewUpdates = false
         releaseEarlyOriginal()
         listenToken = UUID()
         listenTask?.cancel()
@@ -1168,8 +1270,8 @@ final class RepairModel {
 
     private func readBlock(_ item: Recording, start: MediaTime, append: Bool, play: Bool) {
         guard listenTask == nil else { return }
-        let end = loop ? min(duration, passage.start.seconds + passage.duration.seconds) : duration
-        let looping = !append && shouldLoop(at: start.seconds)
+        let end = loop && !isScrubbingShow ? min(duration, passage.start.seconds + passage.duration.seconds) : duration
+        let looping = !append && !isScrubbingShow && shouldLoop(at: start.seconds)
         let length = min(end - start.seconds, looping ? 120 : 12)
         guard length > 0.005 else { return }
         let token = listenToken
@@ -1177,6 +1279,7 @@ final class RepairModel {
         // Continuation blocks follow the currently loaded take when a finished pair couldn't align.
         let singleSide = useSingleSide ?? (append && finishedPlaybackFallback != nil ? player.side : nil)
         loading = !append
+        if !append { pendingPreviewSeekPlay = play }
         isPrefetching = append
         listenTask = Task {
             var directory: URL?
@@ -1186,6 +1289,7 @@ final class RepairModel {
                     listenTask = nil
                     loading = false
                     isPrefetching = false
+                    if !append { pendingPreviewSeekPlay = nil }
                 }
             }
             do {
@@ -1216,7 +1320,8 @@ final class RepairModel {
                     // Only descriptors for previews are reusable. Worker blocks are consumed and then reclaimed.
                     block = next
                     try await player.load(next, at: start.seconds, chosenSide: desiredSide, match: matchLevels,
-                                          autoplay: play, loop: looping)
+                                          autoplay: false, loop: looping)
+                    if listenToken == token, pendingPreviewSeekPlay == true { try player.play() }
                 }
             } catch is CancellationError {
             } catch {
@@ -1261,7 +1366,8 @@ final class RepairModel {
         guard player.isPlaying, let item = selected else { return }
         if player.isLooping { return }
         let position = player.position
-        let limit = min(duration, loop ? passage.start.seconds + passage.duration.seconds : duration)
+        let mayLoop = loop && !isScrubbingShow
+        let limit = min(duration, mayLoop ? passage.start.seconds + passage.duration.seconds : duration)
         let end = player.bufferedEnd.seconds
         if let range = previewPlaybackRange {
             if position >= end - 0.01 {
@@ -1270,7 +1376,7 @@ final class RepairModel {
             }
             return
         }
-        if loop && position >= limit - 0.015 {
+        if mayLoop && position >= limit - 0.015 {
             seek(passage.start.seconds, play: true, preservePassage: true)
             return
         }

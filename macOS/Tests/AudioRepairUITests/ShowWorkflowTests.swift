@@ -3,6 +3,87 @@ import XCTest
 
 final class ShowWorkflowTests: XCTestCase {
     @MainActor
+    func testVideoStartMismatchCanBeOverriddenFromTheQueue() throws {
+        let folder = try reviewFixtureFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = folder.appending(path: "DVD Remux.mkv")
+        try makeTimedVideo(source, audioFilter: "asetpts=PTS+0.25/TB")
+
+        let app = reviewFixtureApp(source: source, folder: folder)
+        app.launch()
+        defer { if app.state != .notRunning { app.terminate() } }
+        let override = app.checkBoxes["repair-video-timestamps"]
+        XCTAssertTrue(override.waitForExistence(timeout: 15))
+        app.checkBoxes["Restore"].click()
+        app.checkBoxes["Balance"].click()
+
+        let warning = app.staticTexts["An audio stream starts at a different time than the video."]
+        let blocked = app.buttons["Process 0 Items"]
+        let ready = app.buttons["Process 1 Item"]
+        XCTAssertTrue(warning.exists)
+        XCTAssertEqual(String(describing: override.value ?? ""), "0")
+        XCTAssertTrue(blocked.exists)
+        XCTAssertFalse(blocked.isEnabled)
+        override.click()
+        XCTAssertTrue(ready.isEnabled)
+        XCTAssertTrue(warning.exists)
+        override.click()
+        XCTAssertFalse(blocked.isEnabled)
+        override.click()
+        ready.click()
+
+        let output = folder.appending(path: "DVD Remux.balance.mkv")
+        XCTAssertTrue(app.staticTexts["Audio timing metadata repaired."].waitForExistence(timeout: 20))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: output.path))
+    }
+
+    @MainActor
+    func testAudioTimestampGapCanBeRetriedFromTheQueue() throws {
+        let folder = try reviewFixtureFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = folder.appending(path: "Audio Gap.mkv")
+        try makeTimedVideo(source, audioFilter: #"asetpts=PTS+0.2/TB*gte(T\,1)"#)
+
+        let app = reviewFixtureApp(source: source, folder: folder)
+        app.launch()
+        defer { if app.state != .notRunning { app.terminate() } }
+        let restore = app.checkBoxes["Restore"]
+        XCTAssertTrue(restore.waitForExistence(timeout: 15))
+        restore.click()
+        app.checkBoxes["Balance"].click()
+        let ready = app.buttons["Process 1 Item"]
+        XCTAssertTrue(ready.isEnabled)
+        ready.click()
+
+        let warning = app.staticTexts["The audio contains discontinuous or drifting presentation timestamps."]
+        XCTAssertTrue(warning.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.buttons["Process 0 Items"].isEnabled)
+        let override = app.checkBoxes["repair-video-timestamps"]
+        XCTAssertTrue(override.exists)
+        override.click()
+        XCTAssertTrue(warning.exists)
+        XCTAssertTrue(ready.isEnabled)
+        ready.click()
+        XCTAssertTrue(app.staticTexts["Audio timing metadata repaired."].waitForExistence(timeout: 20))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appending(path: "Audio Gap.balance.mkv").path))
+    }
+
+    private func makeTimedVideo(_ url: URL, audioFilter: String) throws {
+        let ffmpeg = try XCTUnwrap(["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) })
+        let fixture = Process()
+        fixture.executableURL = URL(fileURLWithPath: ffmpeg)
+        fixture.arguments = [
+            "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=32x32:r=25:d=3",
+            "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=3",
+            "-af", audioFilter, "-c:v", "mpeg2video", "-c:a", "pcm_s24le", "-ac", "2", url.path
+        ]
+        try fixture.run()
+        fixture.waitUntilExit()
+        XCTAssertEqual(fixture.terminationStatus, 0)
+    }
+
+    @MainActor
     func testBalancePreviewWholeShowExportAndFinishedPlaybackAfterRelaunch() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -180,6 +261,50 @@ final class ShowWorkflowTests: XCTestCase {
     }
 
     @MainActor
+    func testDoubleClickResetsIndividualRepairSliders() throws {
+        continueAfterFailure = false
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let suite = "com.audiorepair.tests.\(UUID())"
+        defer {
+            try? FileManager.default.removeItem(at: folder)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+        let source = folder.appending(path: "Slider Resets.wav")
+        try makeSource(source)
+        let app = XCUIApplication()
+        app.launchEnvironment["AUDIO_REPAIR_TEST_DATA"] = folder.appending(path: "State").path
+        app.launchEnvironment["AUDIO_REPAIR_TEST_SOURCE"] = source.path
+        app.launchEnvironment["AUDIO_REPAIR_TEST_PREFERENCES"] = suite
+        app.launch()
+        defer { if app.state != .notRunning { app.terminate() } }
+
+        let balance = app.checkBoxes["Balance"]
+        XCTAssertTrue(balance.waitForExistence(timeout: 15))
+        balance.click()
+        expand(app.disclosureTriangles["Repair Strength"])
+        let strength = app.sliders["repair-strength-Balance"]
+        XCTAssertTrue(strength.waitForExistence(timeout: 5), app.debugDescription)
+        strength.adjust(toNormalizedSliderPosition: 0.75)
+        XCTAssertTrue(app.disclosureTriangles["Repair Strength · Balance High"].exists)
+        strength.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5)).doubleClick()
+        XCTAssertTrue(app.disclosureTriangles["Repair Strength · Balance Min"].exists)
+
+        let stems = app.disclosureTriangles.matching(NSPredicate(format: "label BEGINSWITH %@", "Stem Balance")).firstMatch
+        expand(stems)
+        let vocal = app.sliders["stem-gain-vocals"]
+        let bass = app.sliders["stem-gain-bass"]
+        XCTAssertTrue(vocal.waitForExistence(timeout: 5), app.debugDescription)
+        vocal.adjust(toNormalizedSliderPosition: 0.75)
+        bass.adjust(toNormalizedSliderPosition: 0.25)
+        XCTAssertTrue(stems.label.contains("Vocals +6 dB"))
+        XCTAssertTrue(stems.label.contains("Bass -6 dB"))
+        vocal.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5)).doubleClick()
+        XCTAssertFalse(stems.label.contains("Vocals"))
+        XCTAssertTrue(stems.label.contains("Bass -6 dB"))
+    }
+
+    @MainActor
     func testLivePreviewRefreshesAudioAndVisiblePlotsAfterEdits() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -206,7 +331,9 @@ final class ShowWorkflowTests: XCTestCase {
         let preview = auditionControl("Preview", in: app)
         waitUntilEnabled(preview)
         preview.click()
-        app.disclosureTriangles["Repair Details"].click()
+        app.buttons["Show timeline slider"].click()
+        expand(app.disclosureTriangles["Repair Details"])
+        XCTAssertTrue(app.staticTexts["Auto EQ · Off"].exists)
 
         let plot = app.descendants(matching: .any)["preview-plot-ready"].firstMatch
         let play = app.buttons["Play"]
@@ -216,8 +343,9 @@ final class ShowWorkflowTests: XCTestCase {
             if index < 2 { XCTAssertTrue(plot.waitForExistence(timeout: 15)) }
             if index == 1 { play.click(); XCTAssertTrue(pause.waitForExistence(timeout: 5)) }
             autoEQ.click()
+            let enabledResults = ["Auto EQ · Applied", "Auto EQ · Unchanged"]
             let status = index == 1 ? app.staticTexts["Auto EQ · Off"] :
-                app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@ AND label != %@", "Auto EQ · ", "Auto EQ · Off")).firstMatch
+                app.staticTexts.matching(NSPredicate(format: "label IN %@ OR value IN %@", enabledResults, enabledResults)).firstMatch
             XCTAssertTrue(status.waitForExistence(timeout: 15), "The stage report must follow the new recipe automatically.")
             if index < 2 { XCTAssertTrue(plot.waitForExistence(timeout: 15)) }
             if index == 1 { XCTAssertTrue(pause.exists); pause.click() }
@@ -227,6 +355,285 @@ final class ShowWorkflowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Balance · Off"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.staticTexts["Auto EQ · Off"].exists)
         waitUntilEnabled(preview)
+    }
+
+    @MainActor
+    func testPreviewAndPlotProgressKeepRepairSliderInPlace() throws {
+        continueAfterFailure = false
+        let folder = try reviewFixtureFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = folder.appending(path: "Stable Preview Layout.wav")
+        try makeSource(source)
+        let holdPreview = folder.appending(path: "hold-preview")
+        let holdArtwork = folder.appending(path: "hold-artwork")
+        let previewBlocked = folder.appending(path: "preview-is-blocked")
+        let artworkBlocked = folder.appending(path: "artwork-is-blocked")
+        try Data().write(to: holdArtwork)
+        let app = reviewFixtureApp(source: source, folder: folder)
+        app.launchEnvironment["AUDIO_REPAIR_TEST_PREVIEW_GATE"] = folder.path
+        app.launch()
+        defer { app.terminate() }
+
+        let restore = app.checkBoxes["Restore"]
+        XCTAssertTrue(restore.waitForExistence(timeout: 15))
+        restore.click()
+        app.checkBoxes["Balance"].click()
+        expand(app.disclosureTriangles["Manual EQ"])
+        app.buttons["Render Preview"].click()
+        let preview = auditionControl("Preview", in: app)
+        waitUntilEnabled(preview)
+        preview.click()
+
+        let status = app.staticTexts["playback-status"]
+        let plot = app.descendants(matching: .any)["preview-plot-ready"].firstMatch
+        app.buttons["Show spectrogram"].click()
+        waitForArtwork()
+
+        let gain = app.sliders["manual-eq-gain-0"]
+        let viewport = app.scrollViews["recording-detail-scroll"]
+        let margin = viewport.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.8))
+        for _ in 0..<4 where !gain.isHittable { margin.scroll(byDeltaX: 0, deltaY: -25) }
+        XCTAssertTrue(gain.isHittable)
+        let sliderOrigin = gain.frame.origin
+        let statusY = status.frame.midY
+
+        try FileManager.default.removeItem(at: holdArtwork)
+        XCTAssertTrue(plot.waitForExistence(timeout: 15))
+        checkSliderPosition()
+
+        try FileManager.default.removeItem(at: artworkBlocked)
+        try Data().write(to: holdPreview)
+        try Data().write(to: holdArtwork)
+        gain.adjust(toNormalizedSliderPosition: 0.8)
+        let blocked = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            FileManager.default.fileExists(atPath: previewBlocked.path) && status.exists
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [blocked], timeout: 10), .completed)
+        XCTAssertTrue(app.buttons["Cancel Preview"].exists)
+        XCTAssertEqual(status.frame.midY, statusY, accuracy: 1)
+        checkSliderPosition()
+
+        try FileManager.default.removeItem(at: holdPreview)
+        waitForArtwork()
+        XCTAssertEqual(status.frame.midY, statusY, accuracy: 1)
+        checkSliderPosition()
+
+        try FileManager.default.removeItem(at: holdArtwork)
+        XCTAssertTrue(plot.waitForExistence(timeout: 15))
+        checkSliderPosition()
+
+        func waitForArtwork() {
+            let drawing = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                FileManager.default.fileExists(atPath: artworkBlocked.path) && status.exists
+                    && (status.value as? String) == "Drawing spectrogram"
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [drawing], timeout: 15), .completed,
+                           "Artwork reached gate: \(FileManager.default.fileExists(atPath: artworkBlocked.path)). "
+                               + app.debugDescription)
+        }
+
+        func checkSliderPosition() {
+            XCTAssertEqual(gain.frame.minX, sliderOrigin.x, accuracy: 1)
+            XCTAssertEqual(gain.frame.minY, sliderOrigin.y, accuracy: 1)
+        }
+    }
+
+    @MainActor
+    func testManualEQAndNoiseReductionWithPlotAndWindowScrolling() throws {
+        continueAfterFailure = false
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let suite = "com.audiorepair.tests.\(UUID())"
+        defer {
+            try? FileManager.default.removeItem(at: folder)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+        let source = folder.appending(path: "Noise and Manual EQ.wav")
+        try makeSource(source)
+        let app = XCUIApplication()
+        app.launchEnvironment["AUDIO_REPAIR_TEST_DATA"] = folder.appending(path: "State").path
+        app.launchEnvironment["AUDIO_REPAIR_TEST_SOURCE"] = source.path
+        app.launchEnvironment["AUDIO_REPAIR_TEST_PREFERENCES"] = suite
+        app.launch()
+        defer { if app.state != .notRunning { app.terminate() } }
+
+        let restore = app.checkBoxes["Restore"]
+        XCTAssertTrue(restore.waitForExistence(timeout: 15))
+        restore.click()
+        let noise = app.checkBoxes["Noise Reduction"]
+        XCTAssertEqual(String(describing: noise.value ?? ""), "0")
+        let autoEQ = app.checkBoxes["Auto EQ"]
+        let manual = app.disclosureTriangles["Manual EQ"]
+        XCTAssertTrue(manual.exists)
+        autoEQ.click()
+        XCTAssertFalse(manual.exists)
+        autoEQ.click()
+        expand(manual)
+        let gain = app.sliders["manual-eq-gain-0"]
+        XCTAssertTrue(gain.exists)
+        let frequency = app.textFields["manual-eq-frequency-0"]
+        XCTAssertLessThan(frequency.frame.minX, manual.frame.minX + 75)
+        gain.adjust(toNormalizedSliderPosition: 0.75)
+        noise.click()
+        XCTAssertTrue(app.menuButtons["Noise Profile"].exists)
+        app.buttons["Render Preview"].click()
+        let preview = auditionControl("Preview", in: app)
+        waitUntilEnabled(preview)
+        preview.click()
+        app.buttons["Show timeline slider"].click()
+
+        expand(app.disclosureTriangles["Repair Details"])
+        XCTAssertTrue(app.staticTexts["Manual EQ · Applied"].waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["Noise Reduction · 6 dB maximum"].exists)
+        let delivery = app.disclosureTriangles.matching(NSPredicate(format: "label BEGINSWITH %@", "Delivery")).firstMatch
+        let stems = app.disclosureTriangles.matching(NSPredicate(format: "label BEGINSWITH %@", "Stem Balance")).firstMatch
+        XCTAssertEqual(delivery.frame.minX, manual.frame.minX, accuracy: 2)
+        XCTAssertEqual(stems.frame.minX, manual.frame.minX, accuracy: 2)
+        expand(delivery)
+        expand(stems)
+        XCTAssertTrue(app.sliders["stem-gain-vocals"].exists)
+
+        for display in ["Show waveform", "Show spectrogram"] {
+            app.buttons[display].click()
+            let plot = app.descendants(matching: .any)["preview-plot-ready"].firstMatch
+            XCTAssertTrue(plot.waitForExistence(timeout: 15))
+            let origin = plot.frame.minY
+            plot.scroll(byDeltaX: 0, deltaY: 60)
+            XCTAssertTrue(app.buttons["Reset Zoom"].exists)
+            XCTAssertEqual(plot.frame.minY, origin, accuracy: 1)
+            app.buttons["Reset Zoom"].click()
+        }
+
+        let window = app.windows.firstMatch
+        let oldHeight = window.frame.height
+        let resize = oldHeight > 540 ? oldHeight - 520 : 0
+        func bottomCorner() -> XCUICoordinate {
+            window.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 1))
+                .withOffset(CGVector(dx: -3, dy: -3))
+        }
+        if resize > 0 {
+            let corner = bottomCorner()
+            corner.click(forDuration: 0.1, thenDragTo: corner.withOffset(CGVector(dx: 0, dy: -resize)))
+            XCTAssertLessThan(window.frame.height, oldHeight - 20)
+        }
+        defer {
+            if resize > 0 {
+                let corner = bottomCorner()
+                corner.click(forDuration: 0.1, thenDragTo: corner.withOffset(CGVector(dx: 0, dy: resize)))
+            }
+        }
+
+        let viewport = app.scrollViews["recording-detail-scroll"]
+        XCTAssertTrue(viewport.exists)
+        let wholeShow = app.staticTexts["Whole Show"]
+        let initialY = wholeShow.frame.minY
+        // Use the padded left margin, which lies outside the plot even in a compact window.
+        let outsidePlot = viewport.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.8))
+        outsidePlot.scroll(byDeltaX: 0, deltaY: -500)
+        XCTAssertLessThan(wholeShow.frame.minY, initialY - 20, "The expanded recording should scroll.")
+        outsidePlot.scroll(byDeltaX: 0, deltaY: 500)
+        XCTAssertEqual(wholeShow.frame.minY, initialY, accuracy: 8)
+        app.buttons["Process 1 Item"].scroll(byDeltaX: 0, deltaY: -500)
+        XCTAssertLessThan(wholeShow.frame.minY, initialY - 20, "The wheel over the batch bar should scroll the recording.")
+        outsidePlot.scroll(byDeltaX: 0, deltaY: 500)
+        XCTAssertEqual(wholeShow.frame.minY, initialY, accuracy: 8)
+    }
+
+    @MainActor
+    func testNoiseProfileSuggestionsCanBeAuditionedBeforeSaving() throws {
+        continueAfterFailure = false
+        let folder = try reviewFixtureFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = folder.appending(path: "Room Noise.wav")
+        try makeSource(source, roomNoise: true)
+        let app = reviewFixtureApp(source: source, folder: folder)
+        app.launch()
+        defer { app.terminate() }
+
+        let noise = app.checkBoxes["Noise Reduction"]
+        XCTAssertTrue(noise.waitForExistence(timeout: 15))
+        app.checkBoxes["Restore"].click()
+        noise.click()
+        let profile = app.menuButtons["Noise Profile"]
+        func find() {
+            profile.click()
+            app.menuItems["Find Noise Profile…"].click()
+        }
+        find()
+        let sheet = app.sheets.firstMatch
+        waitUntilEnabled(sheet.buttons["Play Candidate"])
+        sheet.buttons["Play Candidate"].click()
+        XCTAssertTrue(sheet.buttons["Stop"].isEnabled)
+        sheet.buttons["Prepare Comparison"].click()
+        waitUntilEnabled(sheet.buttons["Removed Noise"])
+        sheet.buttons["Removed Noise"].click()
+        XCTAssertTrue(sheet.buttons["Stop"].isEnabled)
+        sheet.buttons["Cancel"].click()
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(profile.exists, "Canceling review should leave the saved profile unset.")
+
+        find()
+        waitUntilEnabled(sheet.buttons["Use This Profile"])
+        sheet.buttons["Use This Profile"].click()
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 5))
+        let saved = app.menuButtons.matching(NSPredicate(format: "label BEGINSWITH %@ OR title BEGINSWITH %@",
+                                                          "Noise Profile · ", "Noise Profile · ")).firstMatch
+        XCTAssertTrue(saved.exists)
+    }
+
+    @MainActor
+    func testWholeShowSeekPlaysWhileTheUpdatedPreviewIsBlocked() throws {
+        continueAfterFailure = false
+        let folder = try reviewFixtureFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = folder.appending(path: "Seek While Rendering.wav")
+        try makeSource(source)
+        let held = folder.appending(path: "hold-preview")
+        let blocked = folder.appending(path: "preview-is-blocked")
+        let app = reviewFixtureApp(source: source, folder: folder)
+        app.launchEnvironment["AUDIO_REPAIR_TEST_PREVIEW_GATE"] = folder.path
+        app.launch()
+        defer { app.terminate() }
+        let restore = app.checkBoxes["Restore"]
+        XCTAssertTrue(restore.waitForExistence(timeout: 15))
+        restore.click()
+        app.checkBoxes["Balance"].click()
+        app.buttons["Render Preview"].click()
+        let preview = auditionControl("Preview", in: app)
+        waitUntilEnabled(preview)
+        preview.click()
+        app.buttons["Play"].click()
+        waitUntilEnabled(app.buttons["Pause"])
+
+        try Data().write(to: held)
+        let slider = app.sliders["Show Position"]
+        slider.adjust(toNormalizedSliderPosition: 0.52)
+        let inProgress = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            FileManager.default.fileExists(atPath: blocked.path)
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [inProgress], timeout: 10), .completed)
+        waitUntilEnabled(app.buttons["Pause"])
+        XCTAssertTrue(app.buttons["Cancel Preview"].exists)
+        XCTAssertFalse(preview.isEnabled)
+        XCTAssertGreaterThan((slider.value as? NSNumber)?.doubleValue ?? 0, 20)
+        try FileManager.default.removeItem(at: held)
+        waitUntilEnabled(preview)
+        XCTAssertTrue(app.buttons["Pause"].exists)
+    }
+
+    private func reviewFixtureFolder() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        return folder
+    }
+
+    @MainActor
+    private func reviewFixtureApp(source: URL, folder: URL) -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchEnvironment["AUDIO_REPAIR_TEST_DATA"] = folder.appending(path: "State").path
+        app.launchEnvironment["AUDIO_REPAIR_TEST_SOURCE"] = source.path
+        app.launchEnvironment["AUDIO_REPAIR_TEST_PREFERENCES"] = "com.audiorepair.tests.\(UUID())"
+        return app
     }
 
     @MainActor
@@ -324,13 +731,19 @@ final class ShowWorkflowTests: XCTestCase {
     }
 
     @MainActor
+    private func expand(_ disclosure: XCUIElement) {
+        // The accessibility frame includes a leading inset before the visible chevron.
+        disclosure.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
+            .withOffset(CGVector(dx: 26, dy: 0)).click()
+    }
+
     private func waitUntilEnabled(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
         let enabled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in element.exists && element.isEnabled },
                                                 object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 25), .completed, file: file, line: line)
     }
 
-    private func makeSource(_ source: URL) throws {
+    private func makeSource(_ source: URL, roomNoise: Bool = false) throws {
         let rate = 48000.0
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2))
         let file = try AVAudioFile(forWriting: source, settings: format.settings)
@@ -344,6 +757,20 @@ final class ShowWorkflowTests: XCTestCase {
             channels[0][frame] = sample
             channels[1][frame] = sample * 0.9
         }
-        for _ in 0..<44 { try file.write(from: buffer) }
+        if roomNoise {
+            let noise = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+            noise.frameLength = frames
+            let samples = try XCTUnwrap(noise.floatChannelData)
+            var state: UInt32 = 37
+            for channel in 0..<2 {
+                for frame in 0..<Int(frames) {
+                    state = 1_664_525 &* state &+ 1_013_904_223
+                    samples[channel][frame] = (Float(state) / Float(UInt32.max) - 0.5) * 0.012
+                }
+            }
+            for second in 0..<44 { try file.write(from: (8..<12).contains(second) ? noise : buffer) }
+        } else {
+            for _ in 0..<44 { try file.write(from: buffer) }
+        }
     }
 }

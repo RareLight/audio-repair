@@ -119,7 +119,7 @@ private final class WorkerInvocation: @unchecked Sendable {
             let now = ProcessInfo.processInfo.systemUptime
             if isCancelled { failure = CancellationError() }
             let timeout: TimeInterval = request.operation == .export ? 24 * 3600 :
-                request.operation == .preview || request.operation == .recover ? 1200 : 120
+                request.operation == .preview || request.operation == .recover || request.operation == .findNoiseProfiles ? 1200 : 120
             if failure == nil, now - start > timeout { failure = WorkerError.failed("The audio engine timed out.") }
             if failure != nil, termination == nil {
                 kill(-pid, SIGTERM)

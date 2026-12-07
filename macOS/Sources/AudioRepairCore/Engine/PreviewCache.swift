@@ -175,7 +175,7 @@ struct PreviewEngineIdentity: Encodable {
         case .restore: ["ApolloFixed.mlmodelc", "ApolloShort.mlmodelc", "hann.f32"]
         case .stemBalance: ["demucs-mlx-swift", "weights/htdemucs.safetensors", "weights/htdemucs_config.json",
                             "mlx-swift_Cmlx.bundle"]
-        case .balance, .autoEQ: [String]()
+        case .balance, .noiseReduction, .autoEQ, .manualEQ: [String]()
         }
         return names.flatMap { name in
             let asset = root.appending(path: name).resolvingSymlinksInPath()

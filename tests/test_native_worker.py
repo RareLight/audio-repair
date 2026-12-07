@@ -129,13 +129,15 @@ class NativeWorkerTests(unittest.TestCase):
         inspection = self.request("inspect", source=str(source))[-1]["inspection"]
         return dict(source=str(source), identity=inspection["identity"], stream=inspection["tracks"][0]["index"])
 
-    def render(self, selected, settings, *, label, reference=None, interval=None):
+    def render(self, selected, settings, *, label, reference=None, interval=None, noise_profile=None):
         folder = self.root / label
         folder.mkdir()
         args = dict(selected, recipe=settings, destination=str(folder), job=str(uuid.uuid4()),
                     journal=str(folder / "publication.json"), delivery="wav")
         if reference:
             args["reference"] = reference
+        if noise_profile:
+            args["noiseProfile"] = noise_profile
         if interval:
             events = self.request("preview", **args, passage=interval, cache=str(folder))
             self.assertEqual([item["event"] for item in events if item["event"] in ("original", "preview")],
@@ -299,6 +301,138 @@ class NativeWorkerTests(unittest.TestCase):
                     self.assertEqual(left.get(metric), right.get(metric), (name, metric))
             np.testing.assert_allclose(sf.read(left["path"], dtype="float32")[0],
                                        sf.read(right["path"], dtype="float32")[0], rtol=0, atol=atol)
+
+    def test_noise_profile_search_and_review_keep_candidates_separate_from_export(self):
+        rate = 48_000
+        time = np.arange(67 * rate) / rate
+        source = self.root / "searchable.wav"
+        dry = np.zeros((len(time), 2), dtype=np.float32)
+        quiet_tone = (time >= 2) & (time < 7)
+        dry[quiet_tone] = .002 * np.sin(2 * np.pi * 440 * time[quiet_tone])[:, None]
+        loud = (time >= 15) & (time < 61)
+        dry[loud] = .15 * np.sin(2 * np.pi * 660 * time[loud])[:, None]
+        rng = np.random.default_rng(26)
+        for begin, end in ((8, 12), (62, 66)):
+            window = slice(begin * rate, end * rate)
+            dry[window] = rng.normal(0, .004, (len(dry[window]), 2))
+        sf.write(source, dry, rate, subtype="FLOAT")
+        selected = self.stereo(source)
+        events = self.request("findNoiseProfiles", **selected)
+        self.assertGreaterEqual(sum(item["event"] == "progress" for item in events), 2)
+        candidates = events[-1]["noiseProfiles"]
+        self.assertEqual(len(candidates), 2)
+
+        def seconds(time):
+            return time["numerator"] / time["denominator"]
+
+        starts = sorted(seconds(value["start"]) for value in candidates)
+        self.assertTrue(8 <= starts[0] <= 10)
+        self.assertTrue(62 <= starts[1] <= 64)
+        self.assertTrue(all(.6 <= seconds(candidate["duration"]) <= 3 for candidate in candidates))
+        output = self.root / "review"
+        output.mkdir()
+        review = self.request("reviewNoiseProfile", **selected, recipe=dict(recipe(), noiseReductionDB=6),
+                              noiseProfile=candidates[0], passage=passage(10, 8), cache=str(output))[-1]
+        samples = []
+        for name in ("original", "candidate", "noiseResidue"):
+            take = review[name]
+            self.assertEqual(seconds(take["start"]), 10)
+            self.assertEqual(take["frames"], 8 * rate)
+            samples.append(sf.read(take["path"], dtype="float32")[0])
+        original, wet, residue = samples
+        np.testing.assert_allclose(original - wet, residue, atol=2e-7)
+        self.assertGreater(np.linalg.norm(residue), 0)
+        result, _ = self.render(selected, dict(recipe(), noiseReductionDB=6), label="without-confirmation")
+        self.assertFalse(result["noiseProfileUsed"])
+
+    def test_noise_profile_search_declines_silence_and_quiet_music_without_steady_noise(self):
+        time = np.arange(8 * RATE) / RATE
+        signal = np.where(time < 3.5, 0, .003 * np.sin(2 * np.pi * 330 * time))
+        source = self.root / "no-profile.wav"
+        sf.write(source, np.column_stack((signal, signal * .9)), RATE, subtype="FLOAT")
+        events = self.request("findNoiseProfiles", **self.stereo(source))
+        self.assertEqual(events[-1]["noiseProfiles"], [])
+
+    def test_noise_reduction_preserves_grid_transients_and_tail(self):
+        for rate in (44_100, 48_000, 96_000):
+            with self.subTest(rate=rate):
+                frames = 4 * rate + 71
+                time = np.arange(frames) / rate
+                rng = np.random.default_rng(73)
+                hiss = rng.normal(0, .004, (frames, 2))
+                hum = .008 * np.sin(2 * np.pi * 60 * time)
+                tones = np.where(time < 1.5, 0, .075 * np.sin(2 * np.pi * 220 * time))
+                dry = np.float32(hiss + hum[:, None] + tones[:, None] * [1, .7])
+                transients = [rate, frames - 3]
+                dry[transients, :] += [.55, .45]
+                source = self.root / f"noise-{rate}.wav"
+                sf.write(source, dry, rate, subtype="FLOAT")
+                selected = self.stereo(source)
+                settings = dict(recipe(), noiseReductionDB=6)
+                interval = passage(0, 5)
+                profile = passage(0, .8)
+                first = self.live_preview(selected, settings, f"noise-first-{rate}", interval=interval, noiseProfile=profile)
+                self.assertEqual(first[0]["processingOrder"], ["noiseReduction"])
+                self.assertTrue(first[0]["noiseProfileUsed"])
+                self.assertIn("Reducing steady noise", first[2])
+                warm = self.live_preview(selected, settings, f"noise-warm-{rate}", interval=interval, noiseProfile=profile)
+                self.assert_preview_equal(warm, first)
+                self.assertNotIn("Reducing steady noise", warm[2])
+                exported = self.render(selected, settings, label=f"noise-export-{rate}", noise_profile=profile)
+                self.equivalent(exported, (first[0], Path(first[1]["preview"]["path"])))
+                wet, actual_rate = sf.read(first[1]["preview"]["path"], dtype="float32")
+                self.assertEqual((actual_rate, wet.shape), (rate, dry.shape))
+                for index in transients:
+                    self.assertGreater(wet[index, 0], 0.4)
+                    self.assertEqual(np.argmax(np.abs(wet[index - 2:index + 3, 0])), 2)
+                quiet = slice(int(.85 * rate), int(.95 * rate))
+                frequencies = np.fft.rfftfreq(len(dry[quiet]), 1 / rate)
+                hiss_band = frequencies > 2000
+                dry_hiss = np.linalg.norm(np.fft.rfft(dry[quiet, 0])[hiss_band])
+                wet_hiss = np.linalg.norm(np.fft.rfft(wet[quiet, 0])[hiss_band])
+                self.assertLess(wet_hiss, .8 * dry_hiss)
+                occupied = slice(2 * rate, 3 * rate)
+                self.assertLess(np.sqrt(np.mean((wet[occupied] - dry[occupied]) ** 2)), .008)
+                unmapped = self.live_preview(selected, settings, f"noise-built-in-{rate}", interval=interval)
+                self.assertFalse(unmapped[0]["noiseProfileUsed"])
+                self.assertIn("Reducing steady noise", unmapped[2])
+                self.assertNotEqual(unmapped[1]["preview"]["contentID"], first[1]["preview"]["contentID"])
+
+    def test_manual_eq_adjusts_only_the_requested_band_and_reuses_noise_reduction(self):
+        time = np.arange(6 * RATE) / RATE
+        tones = 0.08 * (np.sin(2 * np.pi * 200 * time) + np.sin(2 * np.pi * 1500 * time))
+        source = self.root / "manual.wav"
+        sf.write(source, np.column_stack((tones, tones * .8)), RATE, subtype="FLOAT")
+        selected = self.stereo(source)
+        band = dict(frequency=1500, gain_db=6, q=3)
+        settings = dict(recipe(), noiseReductionDB=3, manualEQ=[band])
+        first = self.live_preview(selected, settings, "manual-first", interval=passage(0, 6))
+        self.assertEqual(first[0]["processingOrder"], ["noiseReduction", "manualEQ"])
+        self.assertEqual(first[0]["manualEQ"], "applied")
+        self.assertEqual(first[0]["deessing"], "off")
+        self.assertEqual(first[0]["bands"], [band])
+        edited = dict(settings, manualEQ=[dict(band, gain_db=-6)])
+        warm = self.live_preview(selected, edited, "manual-warm", interval=passage(0, 6))
+        self.assertNotIn("Reducing steady noise", warm[2])
+        self.assertNotIn("Analyzing tonal balance", warm[2])
+        self.assertIn("Applying parametric EQ", warm[2])
+        self.assert_preview_equal(warm, self.live_preview(selected, edited, "manual-cold", checkpoints=False,
+                                                          interval=passage(0, 6)))
+        samples, _ = sf.read(first[1]["preview"]["path"], dtype="float32")
+        kept = slice(2 * RATE, 3 * RATE)
+        fft = np.abs(np.fft.rfft(samples[kept, 0]))
+        self.assertAlmostEqual(20 * np.log10(fft[1500] / fft[200]), 6, delta=.1)
+        automatic = self.live_preview(selected, dict(settings, autoEQ=True), "manual-automatic")
+        self.assertEqual(automatic[0]["processingOrder"], ["noiseReduction", "autoEQ"])
+        self.assertNotIn("manualEQ", automatic[0])
+        manual_only = dict(recipe(), manualEQ=[band])
+        result, path = self.render(selected, manual_only, label="manual-export")
+        self.assertTrue(path.name.endswith(".eq.wav"))
+        self.assertEqual(result["processingOrder"], ["manualEQ"])
+        bad = self.root / "invalid-manual"
+        bad.mkdir()
+        self.request("preview", **selected, recipe=dict(recipe(), manualEQ=[dict(band, q=0)]),
+                     passage=passage(0, 6), cache=str(bad), failure="valid Manual EQ")
 
     def test_live_preview_reuses_matching_dsp_and_rebuilds_invalidated_products(self):
         source = self.root / "live.wav"
@@ -682,6 +816,135 @@ class NativeWorkerTests(unittest.TestCase):
         self.assertEqual(len(result["tracks"]), 2)
         self.assertEqual(result["tracks"][1]["title"], "Companion")
         self.assertEqual(result["tracks"][0]["chapters"][0]["title"], "Opening")
+
+    def test_opt_in_rebases_audio_starts_in_preserved_mpeg2_video(self):
+        audio = self.root / "stereo.wav"
+        samples = np.random.default_rng(172).normal(0, 0.06, size=(RATE * 3, 2))
+        sf.write(audio, samples, RATE, subtype="PCM_24")
+        subtitles = self.root / "captions.srt"
+        subtitles.write_text("1\n00:00:01,200 --> 00:00:02,350\nfirst\n")
+        chapters = self.root / "chapters.txt"
+        chapters.write_text(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=400\nEND=3000\ntitle=Opening\n")
+        source = self.root / "DVD remux.mkv"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-itsoffset", "0.4",
+            "-f", "lavfi", "-i", "testsrc2=s=32x32:r=25:d=3",
+            "-itsoffset", "0.131", "-i", str(audio), "-itsoffset", "0.755", "-i", str(audio),
+            "-itsoffset", "0.267", "-i", str(audio), "-i", str(subtitles), "-f", "ffmetadata", "-i", str(chapters),
+            "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:a", "-map", "4:s", "-map_chapters", "5",
+            "-c:v", "mpeg2video", "-bf", "2", "-c:a", "pcm_s24le", "-c:a:2", "ac3", "-c:s", "srt", str(source),
+        ], check=True)
+        original_hash = file_digest(source)
+        inspection = self.request("inspect", source=str(source))[-1]["inspection"]
+        self.assertTrue(inspection["videoStartMismatch"])
+        self.assertIn("starts at a different time", inspection["videoIssue"])
+        selected = self.stereo(source)
+        journal = self.root / "publication.json"
+        output = self.root / "corrected.mkv"
+        settings = dict(selected, delivery="mkv", job=str(uuid.uuid4()), journal=str(journal),
+                        output=str(output), recipe=recipe(balance=True))
+        self.request("export", **settings, failure="starts at a different time")
+        self.assertFalse(output.exists())
+        receipt = self.request("export", **settings, repairVideoTimestamps=True)[-1]["receipt"]
+        self.assertTrue(receipt["videoTimestampsRepaired"])
+        self.assertEqual(receipt["frames"], RATE * 3)
+        exported = self.request("inspect", source=str(output))[-1]["inspection"]
+        self.assertNotIn("videoIssue", exported)
+        self.assertEqual(len(exported["tracks"]), 3)
+        self.assertEqual(exported["tracks"][0]["chapters"][0]["title"], "Opening")
+        self.assertEqual(file_digest(source), original_hash)
+
+        def stream_starts(path):
+            probe = subprocess.check_output([
+                "ffprobe", "-v", "error", "-show_entries", "stream=codec_type,start_time", "-of", "json", str(path),
+            ], text=True)
+            return [(stream["codec_type"], stream["start_time"]) for stream in json.loads(probe)["streams"]]
+
+        before, after = stream_starts(source), stream_starts(output)
+        self.assertEqual(before[0], ("video", "0.400000"))
+        self.assertLess(float(before[1][1]), float(before[0][1]))
+        self.assertGreater(float(before[2][1]), float(before[0][1]))
+        self.assertEqual(after[:4], [before[0]] + [("audio", "0.400000")] * 3)
+        self.assertEqual(after[4][0], "subtitle")
+        subtitle_probe = [
+            "ffprobe", "-v", "error", "-select_streams", "s", "-show_packets",
+            "-show_entries", "packet=pts,duration", "-of", "compact",
+        ]
+        self.assertEqual(subprocess.check_output(subtitle_probe + [str(output)]),
+                         subprocess.check_output(subtitle_probe + [str(source)]))
+        finished = self.request("listen", **selected, receipt=receipt, passage=passage(0.5, 1),
+                                cache=str(self.root))[-1]
+        self.assertTrue(finished["aligned"])
+
+    def test_timestamp_override_rebuilds_gaps_and_drift_on_the_sample_clock(self):
+        audio = self.root / "stereo.wav"
+        audio_frames = RATE * 6
+        sf.write(audio, pa_mix(bias=3)[:audio_frames], RATE, subtype="PCM_24")
+        commentary = self.root / "commentary.ac3"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(audio), "-c:a", "ac3", str(commentary)],
+                       check=True)
+        clean = self.root / "clean.mkv"
+        source = self.root / "discontinuous.mkv"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=32x32:r=25:d=6",
+            "-i", str(audio), "-i", str(commentary), "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "1:a",
+            "-c:v", "mpeg2video", "-bf", "2", "-c:a", "copy",
+            "-metadata:s:a:1", "title=Commentary", "-metadata:s:a:2", "title=Alternate", str(clean),
+        ], check=True)
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-copyts", "-i", str(clean), "-map", "0", "-c", "copy",
+            "-bsf:a:0", r"setts=ts=TS+250*gte(N\,28)", "-bsf:a:1", "setts=ts=TS+floor(N/4)",
+            "-avoid_negative_ts", "disabled", str(source),
+        ], check=True)
+        original = self.request("inspect", source=str(source))[-1]["inspection"]
+        self.assertNotIn("videoIssue", original)
+        settings = dict(delivery="mkv", recipe=dict(recipe(balance=True), noiseReductionDB=6),
+                        reference=passage(0.25, 3.25), noiseProfile=passage(0.4, 1),
+                        job=str(uuid.uuid4()), journal=str(self.root / "publication.json"))
+        corrected = self.root / "corrected.mkv"
+        selected = self.stereo(source)
+        self.request("export", **selected, **settings, output=str(corrected), failure="discontinuous or drifting")
+        self.assertFalse(corrected.exists())
+        events = self.request("export", **selected, **settings, output=str(corrected), repairVideoTimestamps=True)
+        repaired = events[-1]["receipt"]
+        self.assertTrue(repaired["videoTimestampsRepaired"])
+        self.assertFalse(repaired["aligned"])
+        self.assertEqual(repaired["frames"], audio_frames)
+        self.assertTrue(repaired["stages"]["balanceReferenceUsed"])
+        self.assertTrue(repaired["stages"]["noiseProfileUsed"])
+        self.assertTrue(any("sample clock" in e.get("message", "") for e in events))
+        expected = self.request("export", **self.stereo(clean), **settings)[-1]["receipt"]
+
+        def audio_hash(path, stream):
+            return subprocess.check_output([
+                "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(path), "-map", f"0:a:{stream}",
+                "-af", "asettb=1/sr,asetpts=N", "-c:a", "pcm_f64le", "-f", "hash", "-hash", "sha256", "-",
+            ])
+
+        self.assertEqual(audio_hash(corrected, 0), audio_hash(expected["path"], 0))
+        self.assertEqual(audio_hash(corrected, 1), audio_hash(source, 1))
+        inspected = self.request("inspect", source=str(corrected))[-1]["inspection"]
+        self.assertNotIn("videoIssue", inspected)
+        self.assertEqual([(s["title"], s["codec"]) for s in inspected["tracks"][1:]],
+                         [("Commentary", "pcm_f32le"), ("Alternate", "pcm_s24le")])
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(corrected), "-map", "0:v", "-map", "0:a",
+            "-f", "null", "-",
+        ], check=True)
+
+    def test_timestamp_override_requires_preservable_streams(self):
+        subtitles = self.root / "captions.srt"
+        subtitles.write_text("1\n00:00:00,500 --> 00:00:01,500\nfirst\n")
+        source = self.root / "unsupported-subtitles.mp4"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=32x32:r=25:d=3",
+            "-itsoffset", "0.25", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=3",
+            "-i", str(subtitles), "-c:v", "mpeg4", "-c:a", "aac", "-ac", "2", "-c:s", "mov_text", str(source),
+        ], check=True)
+        self.request("export", **self.stereo(source), delivery="mkv", job=str(uuid.uuid4()),
+                     journal=str(self.root / "publication.json"), recipe=recipe(balance=True),
+                     repairVideoTimestamps=True, failure="cannot be safely copied to Matroska")
+        self.assertFalse(list(self.root.glob("*.mkv")))
 
     def test_recovers_uncommitted_flac_and_refuses_overwrite(self):
         audio = self.root / "headroom.wav"

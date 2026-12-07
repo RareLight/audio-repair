@@ -5,62 +5,87 @@ import SwiftUI
 struct RecordingDetail: View {
     let model: RepairModel
     let recording: Recording
+    @AppStorage("previewTimelineDisplay") private var timelineDisplay = TimelineDisplay.timeline
+    @State private var artwork = TimelineArtwork()
     @State private var details = false
     @State private var runDetailsExpanded = false
     @State private var deliveryOptions = false
+    @State private var viewportFrame = CGRect.null
+    @State private var noiseSearch: NoiseSearch?
+
+    private struct NoiseSearch: Identifiable {
+        let id = UUID()
+        let recording: Recording
+        let passage: Passage
+    }
 
     var body: some View {
         GeometryReader { geometry in
             let compact = geometry.size.height < 530
             VStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: compact ? 7 : 12) {
-                    header
-                    if recording.track != nil {
-                        PassagePlayer(model: model, recording: recording, compact: compact)
-                    }
-                }
-                .frame(maxWidth: 755, alignment: .leading)
-                .padding(.horizontal, 20)
-                .padding(.vertical, compact ? 8 : 14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                Divider()
                 ScrollView {
-                    detailContent
+                    VStack(spacing: 0) {
+                        VStack(alignment: .leading, spacing: compact ? 7 : 12) {
+                            header
+                            if recording.track != nil {
+                                PassagePlayer(model: model, recording: recording, compact: compact,
+                                              artwork: artwork, plotKey: plotKey, timelineDisplay: $timelineDisplay)
+                            }
+                        }
                         .frame(maxWidth: 755, alignment: .leading)
                         .padding(.horizontal, 20)
-                        .padding(.vertical, 14)
+                        .padding(.vertical, compact ? 8 : 14)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        Divider()
+                        detailContent
+                            .frame(maxWidth: 755, alignment: .leading)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .background(DetailScrollRegion(viewportFrame: viewportFrame))
                 }
+                .accessibilityIdentifier("recording-detail-scroll")
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { viewportFrame = $0 }
+                PlaybackStatusBar(model: model, artwork: artwork, plotKey: plotKey,
+                                  inspecting: pendingInspection && model.worker.isConfigured)
+            }
+        }
+        .sheet(item: $noiseSearch) { search in
+            NoiseProfileReview(recording: search.recording, passage: search.passage, worker: model.worker) {
+                model.applyNoiseProfile($0, to: search.recording)
             }
         }
     }
 
+    private var plotKey: TimelineArtwork.Key? {
+        guard let mode = timelineDisplay.mode, let take = model.previewArtworkTakes.first else { return nil }
+        return TimelineArtwork.Key(take: take, mode: mode)
+    }
+
+    private var pendingInspection: Bool { recording.inspection == nil && recording.importIssue == nil }
+
     private var detailContent: some View {
         VStack(alignment: .leading, spacing: 16) {
-            if let issue = model.listeningIssue {
-                Text(issue).font(.callout).foregroundStyle(.secondary)
-            } else if model.player.canSwitch && !model.player.canMatch && model.matchLevels {
-                Text("Level matching is unavailable for this passage.").font(.caption).foregroundStyle(.secondary)
-            }
             if recording.track != nil {
                 if recording.receipt == nil {
                     processing
                     delivery
+                    if let warning = recording.videoTimingWarning {
+                        videoTimingOverride(warning)
+                    }
                 } else if let receipt = recording.receipt {
                     finished(receipt)
                 }
-            } else if recording.inspection == nil && recording.importIssue == nil {
-                if model.worker.isConfigured {
-                    ProgressView("Inspecting recordings").controlSize(.small)
-                } else {
-                    Text("Configure the local audio engine in Settings.").foregroundStyle(.secondary)
-                    SettingsLink()
-                }
+            } else if pendingInspection, !model.worker.isConfigured {
+                Text("Configure the local audio engine in Settings.").foregroundStyle(.secondary)
+                SettingsLink()
             }
-            if let issue = recording.blocker, recording.receipt == nil, recording.inspection != nil || recording.importIssue != nil {
+            if let issue = recording.blocker, issue != recording.videoTimingWarning,
+               recording.receipt == nil, recording.inspection != nil || recording.importIssue != nil {
                 Label(issue, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
             }
-            if let issue = recording.exportIssue {
+            if let issue = recording.exportIssue, recording.delivery != .mkv || issue != recording.audioContinuityWarning {
                 Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
             }
             if recording.reviewRequired {
@@ -154,6 +179,25 @@ struct RecordingDetail: View {
                 .disabled(locked || model.passage.duration.seconds < 3)
                 .help("Use a centered stereo passage between 3 and 120 seconds.")
             }
+            if recording.recipe.noiseReductionDB != nil, model.comparison == nil {
+                Menu {
+                    Button("Find Noise Profile…") {
+                        if model.playbackRequested { model.togglePlay() }
+                        noiseSearch = NoiseSearch(recording: recording, passage: model.passage)
+                    }
+                    Button("Use Start of Passage as Noise Profile", action: model.pinNoiseProfile)
+                    if recording.noiseReference != nil {
+                        Button("Clear Noise Profile", action: model.clearNoiseProfile)
+                    }
+                } label: {
+                    Label(recording.noiseReference.map {
+                        "Noise Profile · \(TimeLabel.format($0.start.seconds))"
+                    } ?? "Noise Profile", systemImage: "waveform")
+                }
+                .fixedSize()
+                .disabled(locked)
+                .help("Choose a passage that starts with steady noise alone. The profile uses up to its first 3 seconds.")
+            }
             if let stages = model.previewStages, model.comparison == nil {
                 stageDisclosure(stages)
             }
@@ -170,7 +214,7 @@ struct RecordingDetail: View {
         let folder = recording.outputFolder(queueDestination: model.queue.destination)
         let folderName = recording.output == nil && model.queue.destination == nil
             ? "Beside original" : (folder.lastPathComponent.isEmpty ? folder.path : folder.lastPathComponent)
-        return DisclosureGroup(isExpanded: $deliveryOptions) {
+        return DisclosureGroup(isExpanded: $deliveryOptions.withoutExpansionAnimation) {
             VStack(alignment: .leading, spacing: 9) {
                 Picker("Format", selection: Binding(get: { recording.delivery }, set: { delivery in
                     model.edit(recording.id) { $0.delivery = delivery; $0.output = nil; $0.exportIssue = nil }
@@ -185,6 +229,9 @@ struct RecordingDetail: View {
                         set: { allowed in model.edit(recording.id) { $0.allowAttenuation = allowed } }
                     ))
                 }
+                if recording.delivery == .mkv, recording.videoTimingWarning == nil, recording.blocker == nil {
+                    videoTimingOverride()
+                }
                 Text(recording.output ?? "Automatic filename")
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
@@ -194,6 +241,7 @@ struct RecordingDetail: View {
                 }
             }
             .padding(.top, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .disabled(locked)
         } label: {
             VStack(alignment: .leading, spacing: 2) {
@@ -205,6 +253,32 @@ struct RecordingDetail: View {
                     .accessibilityLabel("\(recording.delivery.label), \(recording.output ?? folder.path)")
             }
             .accessibilityElement(children: .combine)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func videoTimingOverride(_ warning: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let warning {
+                Label(warning, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
+            }
+            if let continuity = recording.audioContinuityWarning, continuity != warning {
+                Label(continuity, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
+            }
+            Toggle("Treat streams as already aligned", isOn: Binding(
+                get: { recording.repairVideoTimestamps == true },
+                set: { enabled in
+                    model.edit(recording.id) {
+                        $0.repairVideoTimestamps = enabled ? true : nil
+                        if $0.audioContinuityWarning == nil { $0.exportIssue = nil }
+                    }
+                }
+            ))
+            .accessibilityIdentifier("repair-video-timestamps")
+            .disabled(locked)
+            Text("Use this if the content already lines up. MKV export can align stream starts and rebuild broken audio timestamps from the sample count.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -226,11 +300,15 @@ struct RecordingDetail: View {
                 .textSelection(.enabled)
             Text("\(recording.delivery.label) · \(TimeLabel.format(Double(receipt.frames) / Double(receipt.rate)))")
                 .foregroundStyle(.secondary)
+            if receipt.videoTimestampsRepaired == true {
+                Text("Audio timing metadata repaired.")
+                    .foregroundStyle(.secondary)
+            }
             if receipt.gain < 1 {
                 Text("Output attenuated by \(-20 * log10(receipt.gain), format: .number.precision(.fractionLength(2))) dB.")
                     .foregroundStyle(.secondary)
             }
-            DisclosureGroup("Run Details", isExpanded: $runDetailsExpanded) {
+            DisclosureGroup("Run Details", isExpanded: $runDetailsExpanded.withoutExpansionAnimation) {
                 VStack(alignment: .leading, spacing: 8) {
                     if let stats = receipt.runStats {
                         let duration = Duration.seconds(stats.elapsedSeconds).formatted(
@@ -257,17 +335,21 @@ struct RecordingDetail: View {
                 .foregroundStyle(.secondary)
                 .font(.callout)
                 .padding(.top, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     private func stageDisclosure(_ stages: StageResults) -> some View {
-        DisclosureGroup("Repair Details", isExpanded: $details) {
+        DisclosureGroup("Repair Details", isExpanded: $details.withoutExpansionAnimation) {
             stageResults(stages)
                 .foregroundStyle(.secondary)
                 .font(.callout)
                 .padding(.top, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func stageResults(_ stages: StageResults) -> some View {
@@ -286,7 +368,15 @@ struct RecordingDetail: View {
             if recording.balanceReference != nil, stages.balance != "off", !stages.balanceReferenceUsed {
                 Text("The reference lacked stable shared sound. The detector checked for relative shifts.")
             }
-            Text("Auto EQ · \(stages.autoEQ.capitalized)")
+            if let amount = stages.noiseReductionDB {
+                Text("Noise Reduction · \(amount) dB maximum")
+                Text(stages.noiseProfileUsed == true ? "Using saved noise profile" : "Using built-in noise floor")
+            }
+            if let manual = stages.manualEQ {
+                Text("Manual EQ · \(manual.capitalized)")
+            } else {
+                Text("Auto EQ · \(stages.autoEQ.capitalized)")
+            }
             ForEach(stages.bands, id: \.frequency) { band in
                 Text("\(band.frequency, format: .number.precision(.fractionLength(0))) Hz · \(band.gain_db, format: .number.precision(.fractionLength(1))) dB")
             }
@@ -312,7 +402,7 @@ struct RecipeControls: View {
             }
             .toggleStyle(.checkbox)
             if recipe.balance || recipe.autoEQ {
-                DisclosureGroup(isExpanded: $strengthExpanded) {
+                DisclosureGroup(isExpanded: $strengthExpanded.withoutExpansionAnimation) {
                     VStack(alignment: .leading, spacing: 6) {
                         if recipe.balance {
                             RepairStrengthSlider(title: "Balance", amount: $recipe.balanceAmount) { amount in
@@ -338,12 +428,31 @@ struct RecipeControls: View {
                     Text(changes.isEmpty ? "Repair Strength" : "Repair Strength · \(changes.joined(separator: " · "))")
                 }
                 .font(.callout)
-                .instantDisclosure(strengthExpanded)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             StemGainControls(adjustment: $recipe.stemBalance) { adjustment in
                 var draft = recipe
                 draft.stemBalance = adjustment
                 preview?(draft)
+            }
+            if !recipe.autoEQ {
+                ManualEQControls(bands: $recipe.manualEQ) { bands in
+                    var draft = recipe
+                    draft.manualEQ = bands
+                    preview?(draft)
+                }
+            }
+            Toggle("Noise Reduction", isOn: Binding(get: { recipe.noiseReductionDB != nil }, set: {
+                recipe.noiseReductionDB = $0 ? Recipe.defaultNoiseReductionDB : nil
+            }))
+            .toggleStyle(.checkbox)
+            .help("Reduce steady noise. Use a noise-only passage to match the recording’s noise floor.")
+            if let amount = recipe.noiseReductionDB {
+                Stepper("Maximum reduction · \(amount) dB", value: Binding(get: {
+                    recipe.noiseReductionDB ?? Recipe.defaultNoiseReductionDB
+                }, set: { recipe.noiseReductionDB = $0 }), in: Recipe.noiseReductionRange)
+                    .controlSize(.small)
+                    .font(.callout)
             }
         }
     }

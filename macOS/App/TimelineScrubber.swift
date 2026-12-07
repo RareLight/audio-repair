@@ -12,12 +12,14 @@ struct TimelineScrubber: View {
     let highlightedRange: ClosedRange<Double>?
     let availability: String?
     var zoomResetID: Passage? = nil
+    var scrub: ((Double) -> Void)? = nil
     let seek: (Double) -> Void
     @State private var drag: Double?
     @State private var zoom = PreviewZoom()
-    @State private var plotWidth: CGFloat = 0
+    @State private var plotFrame = CGRect.null
     @Environment(\.displayScale) private var displayScale
 
+    private var plotWidth: CGFloat { plotFrame.isNull ? 0 : plotFrame.width }
     private var shown: Double { min(duration, max(0, drag ?? position)) }
     private var viewportPixels: Int { max(1, Int((plotWidth * displayScale).rounded())) }
     private var minimumSpan: Double {
@@ -36,7 +38,12 @@ struct TimelineScrubber: View {
         VStack(alignment: .leading, spacing: 3) {
             if display == nil {
                 Slider(value: Binding(get: { shown }, set: { value in
-                    if drag == nil { seek(value) } else { drag = value }
+                    if drag == nil {
+                        seek(value)
+                    } else {
+                        drag = value
+                        scrub?(value)
+                    }
                 }), in: 0...max(0.01, duration)) { editing in
                     if editing { drag = shown }
                     else if let drag { self.drag = nil; seek(drag) }
@@ -78,7 +85,10 @@ struct TimelineScrubber: View {
                     }
                     .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
                     .clipShape(RoundedRectangle(cornerRadius: 5))
-                    .background { PreviewScrollZoom { factor, anchor in changeZoom(by: factor, at: anchor) } }
+                    .background {
+                        PreviewScrollZoom(plotFrame: plotFrame) { factor, anchor in changeZoom(by: factor, at: anchor) }
+                    }
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { plotFrame = $0 }
                     .contentShape(Rectangle())
                     .gesture(DragGesture(minimumDistance: 0).onChanged { value in
                         drag = time(at: value.location.x, width: geometry.size.width)
@@ -86,7 +96,6 @@ struct TimelineScrubber: View {
                         drag = nil
                         seek(time(at: value.location.x, width: geometry.size.width))
                     })
-                    .onChange(of: geometry.size.width, initial: true) { _, width in plotWidth = width }
                 }
                 .frame(height: display == .spectrogram ? (compact ? 144 : 232) : (compact ? 104 : 168))
                 .focusable()

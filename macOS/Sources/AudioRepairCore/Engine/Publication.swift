@@ -44,11 +44,45 @@ func makeScratch(in folder: URL, prefix: String) throws -> URL {
     return url
 }
 
+enum PublicationMethod: String, Codable, CaseIterable {
+    case link, exclusiveRename
+
+    func install(_ staged: URL, at output: URL) throws {
+        let result = switch self {
+        case .link: Darwin.link(staged.path, output.path)
+        case .exclusiveRename: renamex_np(staged.path, output.path, UInt32(RENAME_EXCL))
+        }
+        guard result == 0 else { throw posixFailure() }
+    }
+
+    static func supported(in scratch: URL) throws -> Self {
+        let marker = scratch.appending(path: "publication-check")
+        let published = scratch.appending(path: "publication-check-output")
+        defer {
+            try? FileManager.default.removeItem(at: marker)
+            try? FileManager.default.removeItem(at: published)
+        }
+        try Data().write(to: marker, options: .withoutOverwriting)
+        do {
+            try Self.link.install(marker, at: published)
+            return .link
+        } catch {
+            // Some network shares can rename without replacing a file but cannot create a hard link.
+            do {
+                try Self.exclusiveRename.install(marker, at: published)
+                return .exclusiveRename
+            } catch {
+                throw WorkerError.failed("This destination cannot publish an export without risking replacement of an existing file. Choose another folder.")
+            }
+        }
+    }
+}
+
 struct PublicationRecord: Codable {
     let job: UUID
     let attempt: UUID
     let scratch: String
-    var method: String?
+    var method: PublicationMethod?
     var staged: String?
     var receipt: Receipt?
     var committed: Bool?
@@ -87,7 +121,7 @@ struct Publication {
             var result = record.receipt
             if let receipt = result {
                 let output = URL(fileURLWithPath: receipt.path)
-                guard let staged = record.staged, record.method == "link" else {
+                guard let staged = record.staged, record.method != nil else {
                     throw WorkerError.protocolViolation
                 }
                 let stage = URL(fileURLWithPath: staged)

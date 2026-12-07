@@ -1,7 +1,7 @@
 import Foundation
 
 public struct WorkerRequest: Codable, Sendable {
-    public enum Operation: String, Codable, Sendable { case inspect, listen, preview, export, recover, visualize }
+    public enum Operation: String, Codable, Sendable { case inspect, listen, preview, export, recover, visualize, findNoiseProfiles, reviewNoiseProfile }
     public let version: Int
     public var requestID = UUID()
     public var operation: Operation
@@ -10,9 +10,11 @@ public struct WorkerRequest: Codable, Sendable {
     public var stream: Int?
     public var recipe: Recipe?
     public var reference: Passage?
+    public var noiseProfile: Passage?
     public var passage: Passage?
     public var receipt: Receipt?
     public var delivery: Delivery?
+    public var repairVideoTimestamps: Bool?
     public var allowAttenuation: Bool?
     public var output: String?
     public var destination: String?
@@ -35,7 +37,9 @@ public struct WorkerRequest: Codable, Sendable {
         stream = recording?.stream
         recipe = recording?.recipe
         reference = recording?.balanceReference
+        noiseProfile = recording?.noiseReference
         delivery = recording?.delivery
+        repairVideoTimestamps = recording?.repairVideoTimestamps
         allowAttenuation = recording?.allowAttenuation
         output = recording?.output
         job = recording?.id
@@ -75,6 +79,8 @@ public struct WorkerEvent: Codable, Sendable {
     public internal(set) var originalIssue: String? = nil
     public internal(set) var finishedIssue: String? = nil
     public internal(set) var stages: StageResults? = nil
+    public internal(set) var noiseProfiles: [Passage]? = nil
+    public internal(set) var noiseResidue: AudioTake? = nil
     public internal(set) var originalLoudness: Double? = nil
 }
 

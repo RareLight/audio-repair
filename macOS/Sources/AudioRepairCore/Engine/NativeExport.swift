@@ -21,24 +21,44 @@ extension RequestWorker {
             let tools = MediaTool(directory: scratch)
             var record = PublicationRecord(job: job, attempt: request.requestID, scratch: scratch.path)
             try publication.save(record)
-            let marker = scratch.appending(path: "publication-check")
-            try Data().write(to: marker, options: .withoutOverwriting)
-            guard link(marker.path, marker.appendingPathExtension("link").path) == 0 else {
-                throw WorkerError.failed("This destination does not support safe publication. Choose another folder.")
-            }
+            let method = try PublicationMethod.supported(in: scratch)
 
             let rate = recipe.restore ? 44_100 : track.rate
             try progress("Checking source timing")
-            if delivery == .mkv { try media.validatePreservation(tools: tools) }
-            let span = try media.span(track, tools: tools, trimAAC: true)
+            let timing = try delivery == .mkv ? media.preservationTiming(tools: tools) : nil
+            let mayRepairTiming = timing != nil && request.repairVideoTimestamps == true
+            let correctsStartTimes = timing.map { !$0.audioCorrections.isEmpty } ?? false
+            if correctsStartTimes, !mayRepairTiming {
+                throw WorkerError.failed(Inspection.videoStartWarning
+                    + " Enable Treat streams as already aligned to export video.")
+            }
+            let span = try media.span(track, tools: tools, trimAAC: true, repairTimestamps: mayRepairTiming)
             guard try MediaTiming.add(span.start, origin, subtract: true).numerator == 0 else {
                 throw WorkerError.failed("Original audio timing changed during export.")
             }
+            var companionSpans: [Int: StreamSpan] = [:]
+            var companionRepairs: [Int: CompanionTimingRepair] = [:]
+            var containerBytes = timing == nil ? 0 : request.identity?.size ?? 0
+            if timing != nil {
+                for companion in media.ordered where companion.codec_type == "audio" && companion.index != track.index {
+                    let span = try media.span(companion, tools: tools, trimAAC: false, repairTimestamps: mayRepairTiming)
+                    companionSpans[companion.index] = span
+                    if span.rebuildTimestamps {
+                        let repair = try CompanionTimingRepair(companion, span: span)
+                        companionRepairs[companion.index] = repair
+                        // Reserve space for both the temporary track and its copy in the finished MKV.
+                        guard repair.bytes <= (Int64.max - containerBytes) / 2 else { throw MediaTiming.invalid }
+                        containerBytes += 2 * repair.bytes
+                    }
+                }
+            }
+            let repairingTimestamps = correctsStartTimes || span.rebuildTimestamps || !companionRepairs.isEmpty
             let estimated = try MediaTiming.ceil(.init(frame: span.frames, rate: span.rate), at: rate)
             let refs: Int64 = recipe.balance && request.reference != nil ? Int64(rate) * 122 : 0
-            let copies: Int64 = 2 + (recipe.balance ? 1 : 0) + (recipe.autoEQ ? 2 : 0)
+            let profileFrames = recipe.noiseReductionDB != nil && request.noiseProfile != nil ? Int64(rate) * 3 : 0
+            let copies: Int64 = 2 + (recipe.balance ? 1 : 0) + recipe.effectsScratchCopies
                 + (recipe.restore ? 1 : 0) + (delivery == .mkv ? 1 : 0) + (adjustment == nil ? 0 : 2)
-            var extraFrames = refs
+            var extraFrames = refs + profileFrames
             if let adjustment {
                 let modelFrames = try MediaTiming.ceil(.init(frame: estimated, rate: rate), at: DemucsSchedule.rate)
                 let windowLimit = DemucsSchedule.kept + 2 * DemucsSchedule.context
@@ -53,14 +73,18 @@ extension RequestWorker {
                 }
             }
             try checkScratch(at: scratch, frames: estimated, reference: extraFrames, copies: copies,
-                             videoBytes: delivery == .mkv ? request.identity?.size ?? 0 : 0)
+                             videoBytes: containerBytes)
 
-            try progress("Decoding audio")
+            try progress(span.rebuildTimestamps ? "Decoding audio and rebuilding its sample clock" : "Decoding audio")
             let decoding = signpost.beginInterval("Decode")
             let decoded = try media.decode(track, span: span, rate: rate, to: scratch.appending(path: "dry.pcm"), tools: tools)
             signpost.endInterval("Decode", decoding)
-            let ref = try reference(media, track, origin: origin, rate: rate, tools: tools)
-            let (pcm, stages) = try render(decoded, kept: 0..<decoded.frames, recipe: recipe, reference: ref, tools: tools)
+            let rebuiltSource = span.rebuildTimestamps ? decoded : nil
+            let ref = try reference(media, track, origin: origin, rate: rate, tools: tools, rebuiltSource: rebuiltSource)
+            let profile = try decodeNoiseProfile(media, track, origin: origin, rate: rate, tools: tools,
+                                                 rebuiltSource: rebuiltSource)
+            let (pcm, stages) = try render(decoded, kept: 0..<decoded.frames, recipe: recipe, reference: ref,
+                                           noiseProfile: profile, tools: tools)
             let extrema = try pcm.scan()
             let gain = try outputGain(extrema, floating: delivery == .wav)
             try progress("Encoding audio")
@@ -69,10 +93,18 @@ extension RequestWorker {
             signpost.endInterval("Encode", encode)
 
             let staged: URL
-            if delivery == .mkv {
-                try progress("Assembling and checking video")
+            if let timing {
+                var replacements = [track.index: encoded]
+                for companion in media.ordered {
+                    if let repair = companionRepairs[companion.index] {
+                        try progress("Rebuilding timestamps for audio stream \(companion.index)")
+                        replacements[companion.index] = try media.rebuildCompanion(companion, repair: repair, tools: tools)
+                    }
+                }
+                try progress(repairingTimestamps ? "Assembling video with corrected audio timestamps"
+                             : "Assembling and checking video")
                 staged = scratch.appending(path: "staged.mkv")
-                try media.remux(replacing: track, with: encoded, span: span, to: staged, tools: tools)
+                try media.remux(primary: track.index, replacing: replacements, timing: timing, to: staged, tools: tools)
             } else {
                 staged = encoded
             }
@@ -82,8 +114,10 @@ extension RequestWorker {
             let rendered = try MediaSource(staged, tools: tools)
             let outputTrack: MediaStream
             let outputSpan: StreamSpan
-            if delivery == .mkv {
+            if let timing {
                 (outputTrack, outputSpan) = try media.verifyPreservation(rendered, primary: track, source: span,
+                                                                        timing: timing, companionSpans: companionSpans,
+                                                                        companionRepairs: companionRepairs,
                                                                         rate: rate, frames: pcm.frames, tools: tools)
             } else {
                 outputTrack = try rendered.inventory.selected(0)
@@ -113,8 +147,9 @@ extension RequestWorker {
             )
             let lengthDifference = try MediaTiming.add(.init(frame: outputSpan.frames, rate: rate),
                                                        .init(frame: span.frames, rate: span.rate), subtract: true)
-            let aligned = !MediaTiming.exceeds(lengthDifference, tolerance)
-            record.method = "link"
+            // Source audition seeks by the original timestamps, which are unreliable after a clock rebuild.
+            let aligned = !span.rebuildTimestamps && !MediaTiming.exceeds(lengthDifference, tolerance)
+            record.method = method
             record.staged = staged.path
             for index in 1..<Int.max {
                 let candidate = numbered(output, index: index)
@@ -128,13 +163,15 @@ extension RequestWorker {
                 let receipt = Receipt(path: candidate.path, identity: stagedIdentity, sha256: digest, stream: outputTrack.index,
                                       sourceStream: track.index, sourceIdentity: sourceIdentity, sourceOrigin: origin,
                                       origin: outputSpan.start, frames: outputSpan.frames, rate: rate, gain: gain,
-                                      aligned: aligned, tolerance: tolerance, stages: stages, runStats: stats)
+                                      aligned: aligned, tolerance: tolerance, stages: stages, runStats: stats,
+                                      videoTimestampsRepaired: repairingTimestamps ? true : nil)
                 record.receipt = receipt
                 try publication.save(record)
-                if link(staged.path, candidate.path) != 0 {
-                    if errno == EEXIST, request.output == nil { continue }
-                    if errno == EEXIST { throw WorkerError.failed("The output already exists.") }
-                    throw posixFailure()
+                do {
+                    try method.install(staged, at: candidate)
+                } catch let error as POSIXError where error.code == .EEXIST {
+                    if request.output == nil { continue }
+                    throw WorkerError.failed("The output already exists.")
                 }
                 try syncFile(candidate.deletingLastPathComponent())
                 record.committed = true
@@ -149,7 +186,8 @@ extension RequestWorker {
     private func destination(for source: URL, recipe: Recipe, delivery: Delivery) throws -> URL {
         let defaultStem = source.deletingPathExtension().lastPathComponent
             + (recipe.restore ? ".repaired" : "") + (recipe.activeStemBalance == nil ? "" : ".stems")
-            + (recipe.autoEQ ? ".eq" : "") + (recipe.balance ? ".balance" : "")
+            + (recipe.noiseReductionDB == nil ? "" : ".denoise")
+            + (recipe.autoEQ || !recipe.activeManualEQ.isEmpty ? ".eq" : "") + (recipe.balance ? ".balance" : "")
         let output: URL
         if let path = request.output {
             let explicit = URL(fileURLWithPath: path)
