@@ -41,7 +41,14 @@ struct RequestWorker {
     }
 
     func progress(_ message: String) throws {
-        try emit(.progress) { $0.message = message }
+        try progress(message, fraction: nil)
+    }
+
+    func progress(_ message: String, fraction: Double?) throws {
+        try emit(.progress) {
+            $0.message = message
+            $0.fraction = fraction
+        }
     }
 
     func execute() throws {
@@ -170,10 +177,11 @@ struct RequestWorker {
     }
 
     func decodeNoiseProfile(_ media: MediaSource, _ track: MediaStream, origin: MediaTime, rate: Int,
-                            tools: MediaTool, rebuiltSource: PCMSource? = nil) throws -> (PCMSource, Range<Int64>)? {
+                            tools: MediaTool, rebuiltSource: PCMSource? = nil,
+                            reportProgress: ((String) throws -> Void)? = nil) throws -> (PCMSource, Range<Int64>)? {
         guard request.recipe?.noiseReductionDB != nil, let interval = request.noiseProfile else { return nil }
         try NoiseReduction.validateProfile(interval)
-        try progress("Decoding noise profile")
+        try (reportProgress ?? progress)("Decoding noise profile")
         let part = try rebuiltSource.map { try passageOnSampleClock(interval, in: $0) }
             ?? media.decode(track, origin: origin, passage: interval, rate: rate, contextSeconds: 0,
                             to: tools.directory.appending(path: "noise-profile.pcm"), tools: tools)
@@ -195,20 +203,27 @@ struct RequestWorker {
     func render(
         _ decoded: PCMSource, kept: Range<Int64>, recipe: Recipe, reference: (PCMSource, Range<Int64>)?,
         noiseProfile: (PCMSource, Range<Int64>)? = nil, tools: MediaTool, checkpoints: PreviewCache? = nil, restoreIdentity: String = "",
-        stemIdentity: String = "", checkpoint: () throws -> Void = {}
+        stemIdentity: String = "", exportProgress: ((String, RepairStage?, Double?) throws -> Void)? = nil,
+        checkpoint: () throws -> Void = {}
     ) throws -> (PCMSource, StageResults) {
         let interval = signpost.beginInterval("DSP")
         defer { signpost.endInterval("DSP", interval) }
+        func report(_ stage: RepairStage?, _ message: String, _ fraction: Double?) throws {
+            if let exportProgress { try exportProgress(message, stage, fraction) }
+            else { try progress(message, fraction: fraction) }
+        }
         return try NativeDSP.render(decoded, kept: kept, recipe: recipe, reference: reference,
-                                    noiseProfile: noiseProfile, directory: tools.directory, progress: progress,
+                                    noiseProfile: noiseProfile, directory: tools.directory,
+                                    progress: { try report(nil, $0, nil) },
                                     cache: checkpoints, restoreIdentity: restoreIdentity, stemIdentity: stemIdentity,
                                     checkpoint: checkpoint,
                                     stemBalance: {
                                         try adjustStem(from: $0, in: $1, adjustment: $2, tools: tools,
                                                        checkpoints: checkpoints, modelIdentity: stemIdentity,
+                                                       reportProgress: { try report(.stemBalance, $0, $1) },
                                                        checkpoint: checkpoint)
                                     },
-                                    restore: { try restore($0, tools: tools) })
+                                    restore: { try restore($0, tools: tools) { try report(.restore, $0, $1) } })
     }
 
     private struct PassageGrid: Codable {

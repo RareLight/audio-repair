@@ -9,9 +9,16 @@ extension RequestWorker {
             throw WorkerError.failed("Choose a repair before exporting.")
         }
         let adjustment = recipe.activeStemBalance
+        let progressPlan = ExportProgressPlan(recipe: recipe, video: delivery == .mkv)
+        var overall = 0.0
+        func report(_ message: String, _ fraction: Double? = nil) throws {
+            if let fraction { overall = max(overall, fraction) }
+            try progress(message, fraction: overall)
+        }
         if adjustment != nil { _ = try DemucsAssets.locate() }
         let publication = Publication(path: URL(fileURLWithPath: journal))
         try publication.locked {
+            try report("Opening source")
             let probe = try makeScratch(in: temporaryRoot, prefix: "audio-repair-probe-")
             defer { try? FileManager.default.removeItem(at: probe) }
             let (media, track, origin) = try source(tools: MediaTool(directory: probe))
@@ -24,7 +31,7 @@ extension RequestWorker {
             let method = try PublicationMethod.supported(in: scratch)
 
             let rate = recipe.restore ? 44_100 : track.rate
-            try progress("Checking source timing")
+            try report("Checking source timing")
             let timing = try delivery == .mkv ? media.preservationTiming(tools: tools) : nil
             let mayRepairTiming = timing != nil && request.repairVideoTimestamps == true
             let correctsStartTimes = timing.map { !$0.audioCorrections.isEmpty } ?? false
@@ -75,19 +82,26 @@ extension RequestWorker {
             try checkScratch(at: scratch, frames: estimated, reference: extraFrames, copies: copies,
                              videoBytes: containerBytes)
 
-            try progress(span.rebuildTimestamps ? "Decoding audio and rebuilding its sample clock" : "Decoding audio")
+            let decodeStep = span.rebuildTimestamps ? "Decoding audio and rebuilding its sample clock" : "Decoding audio"
+            try report(decodeStep, progressPlan.fraction(.decode))
             let decoding = signpost.beginInterval("Decode")
-            let decoded = try media.decode(track, span: span, rate: rate, to: scratch.appending(path: "dry.pcm"), tools: tools)
+            let decoded = try media.decode(track, span: span, rate: rate, to: scratch.appending(path: "dry.pcm"),
+                                           tools: tools) { frames in
+                try report(decodeStep, progressPlan.fraction(.decode, completed: Double(frames) / Double(estimated)))
+            }
             signpost.endInterval("Decode", decoding)
+            try report("Preparing audio repair", progressPlan.fraction(.repair))
             let rebuiltSource = span.rebuildTimestamps ? decoded : nil
             let ref = try reference(media, track, origin: origin, rate: rate, tools: tools, rebuiltSource: rebuiltSource)
             let profile = try decodeNoiseProfile(media, track, origin: origin, rate: rate, tools: tools,
-                                                 rebuiltSource: rebuiltSource)
+                                                 rebuiltSource: rebuiltSource, reportProgress: { try report($0) })
             let (pcm, stages) = try render(decoded, kept: 0..<decoded.frames, recipe: recipe, reference: ref,
-                                           noiseProfile: profile, tools: tools)
+                                           noiseProfile: profile, tools: tools, exportProgress: { message, stage, fraction in
+                try report(message, progressPlan.repairFraction(stage: stage, completed: fraction))
+            })
             let extrema = try pcm.scan()
             let gain = try outputGain(extrema, floating: delivery == .wav)
-            try progress("Encoding audio")
+            try report("Encoding audio", progressPlan.fraction(.encode))
             let encode = signpost.beginInterval("Encode")
             let encoded = try encodeAudio(pcm, media: media, delivery: delivery, gain: gain, tools: tools)
             signpost.endInterval("Encode", encode)
@@ -97,19 +111,19 @@ extension RequestWorker {
                 var replacements = [track.index: encoded]
                 for companion in media.ordered {
                     if let repair = companionRepairs[companion.index] {
-                        try progress("Rebuilding timestamps for audio stream \(companion.index)")
+                        try report("Rebuilding timestamps for audio stream \(companion.index)", progressPlan.fraction(.assemble))
                         replacements[companion.index] = try media.rebuildCompanion(companion, repair: repair, tools: tools)
                     }
                 }
-                try progress(repairingTimestamps ? "Assembling video with corrected audio timestamps"
-                             : "Assembling and checking video")
+                try report(repairingTimestamps ? "Assembling video with corrected audio timestamps" : "Assembling and checking video",
+                           progressPlan.fraction(.assemble))
                 staged = scratch.appending(path: "staged.mkv")
                 try media.remux(primary: track.index, replacing: replacements, timing: timing, to: staged, tools: tools)
             } else {
                 staged = encoded
             }
 
-            try progress("Verifying publication")
+            try report("Verifying publication", progressPlan.fraction(.verify))
             let verification = signpost.beginInterval("Verify")
             let rendered = try MediaSource(staged, tools: tools)
             let outputTrack: MediaStream
@@ -151,6 +165,7 @@ extension RequestWorker {
             let aligned = !span.rebuildTimestamps && !MediaTiming.exceeds(lengthDifference, tolerance)
             record.method = method
             record.staged = staged.path
+            try report("Publishing output", progressPlan.fraction(.publish))
             for index in 1..<Int.max {
                 let candidate = numbered(output, index: index)
                 if request.output == nil, existingEntry(candidate) { continue }
@@ -176,6 +191,7 @@ extension RequestWorker {
                 try syncFile(candidate.deletingLastPathComponent())
                 record.committed = true
                 try publication.save(record)
+                try report("Export complete", 1)
                 try emit(.result) { $0.receipt = receipt }
                 return
             }
@@ -269,5 +285,43 @@ extension RequestWorker {
             : ["-c:a", "flac", "-sample_fmt", "s32", "-bits_per_raw_sample", "24", "-f", "flac"]
         _ = try tools.run("ffmpeg", args + [output.path])
         return output
+    }
+}
+
+private struct ExportProgressPlan {
+    enum Phase { case decode, repair, encode, assemble, verify, publish }
+
+    private let modelStages: [RepairStage]
+    private let repairWeight: Double
+    private let ranges: [Phase: ClosedRange<Double>]
+    private static let modelWeight = 10.0
+
+    init(recipe: Recipe, video: Bool) {
+        modelStages = recipe.processingOrder.filter { $0 == .restore || $0 == .stemBalance }
+        // These weights allocate progress to completed work. They are independent of elapsed time.
+        repairWeight = 3 + Double(modelStages.count) * Self.modelWeight
+        let weights: [(Phase, Double)] = [
+            (.decode, 2), (.repair, repairWeight), (.encode, 2), (.assemble, video ? 2 : 0),
+            (.verify, 2), (.publish, 1)
+        ]
+        let timingWeight = 1.0
+        let total = weights.reduce(timingWeight) { $0 + $1.1 }
+        var offset = timingWeight
+        var phases: [Phase: ClosedRange<Double>] = [:]
+        for (phase, weight) in weights {
+            phases[phase] = (offset / total)...((offset + weight) / total)
+            offset += weight
+        }
+        ranges = phases
+    }
+
+    func fraction(_ phase: Phase, completed: Double = 0) -> Double {
+        guard let range = ranges[phase] else { return 0 }
+        return range.lowerBound + (range.upperBound - range.lowerBound) * min(max(0, completed), 1)
+    }
+
+    func repairFraction(stage: RepairStage?, completed: Double?) -> Double? {
+        guard let stage, let completed, let index = modelStages.firstIndex(of: stage) else { return nil }
+        return fraction(.repair, completed: (Double(index) + completed) * Self.modelWeight / repairWeight)
     }
 }

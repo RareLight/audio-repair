@@ -4,14 +4,40 @@ import SwiftUI
 /// Route the wheel to the visible plot under the pointer or to the recording’s scroll view.
 struct DetailScrollRegion: NSViewRepresentable {
     let viewportFrame: CGRect
+    let inspector: InspectorTarget?
+
     func makeNSView(context: Context) -> Region { Region() }
 
-    func updateNSView(_ view: Region, context: Context) { view.viewportFrame = viewportFrame }
+    func updateNSView(_ view: Region, context: Context) {
+        view.viewportFrame = viewportFrame
+        view.inspector = inspector
+    }
 
     static func dismantleNSView(_ view: Region, coordinator: ()) { view.stopMonitoring() }
 
+    @MainActor final class InspectorTarget {
+        weak var view: NSView?
+
+        func contains(_ event: NSEvent) -> Bool {
+            guard let view, view.window === event.window, !view.isHiddenOrHasHiddenAncestor else { return false }
+            return view.visibleRect.contains(view.convert(event.locationInWindow, from: nil))
+        }
+    }
+
+    struct InspectorViewport: NSViewRepresentable {
+        let target: InspectorTarget
+
+        func makeNSView(context: Context) -> NSView { Viewport() }
+        func updateNSView(_ view: NSView, context: Context) { target.view = view }
+
+        private final class Viewport: NSView {
+            override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        }
+    }
+
     final class Region: NSView {
         var viewportFrame = CGRect.null
+        var inspector: InspectorTarget?
         private var monitor: Any?
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -34,6 +60,7 @@ struct DetailScrollRegion: NSViewRepresentable {
         private func route(_ event: NSEvent) -> Bool {
             guard let window, window.isKeyWindow, event.window === window, !isHiddenOrHasHiddenAncestor,
                   let scroll = enclosingScrollView else { return false }
+            if inspector?.contains(event) == true { return false }
             if let content = window.contentView {
                 let local = content.convert(event.locationInWindow, from: nil)
                 let point = CGPoint(x: local.x - content.bounds.minX,

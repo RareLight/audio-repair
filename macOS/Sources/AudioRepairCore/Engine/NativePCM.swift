@@ -121,7 +121,8 @@ extension MediaSource {
     }
 
     func decode(
-        _ track: MediaStream, span: StreamSpan? = nil, rate: Int, to output: URL, tools: MediaTool
+        _ track: MediaStream, span: StreamSpan? = nil, rate: Int, to output: URL, tools: MediaTool,
+        framesWritten: ((Int64) throws -> Void)? = nil
     ) throws -> PCMSource {
         let format = try PCMFormat(rate: rate)
         var args = MediaTool.ffmpeg + MediaTool.input + ["-i", url.path, "-map", "0:\(track.index)"]
@@ -132,7 +133,30 @@ extension MediaSource {
         }
         if !filters.isEmpty { args += ["-af", filters.joined(separator: ",")] }
         args += ["-ar", String(rate), "-c:a", "pcm_f32le", "-f", "f32le", output.path]
-        _ = try tools.run("ffmpeg", args)
+        if let framesWritten {
+            #if DEBUG
+            // Give the macOS UI tests time to observe multiple updates from a short fixture.
+            if ProcessInfo.processInfo.environment["AUDIO_REPAIR_TEST_SLOW_EXPORT_DECODE"] == "1" {
+                args.insert(contentsOf: ["-readrate", "0.3"], at: 0)
+            }
+            #endif
+            var last: Int64 = 0
+            try tools.stream("ffmpeg", ["-progress", "pipe:1"] + args) { file in
+                _ = try MediaTool.lines(file) { line in
+                    if let bytes = line.wholeMatch(of: #/total_size=(\d+)/#)?.1,
+                       let size = Int64(bytes) {
+                        let frames = size / format.bytesPerFrame
+                        if frames > last {
+                            last = frames
+                            try framesWritten(frames)
+                        }
+                    }
+                    return true
+                }
+            }
+        } else {
+            _ = try tools.run("ffmpeg", args)
+        }
         let pcm = try PCMSource(output, format: format)
         if let span {
             let expected = try MediaTiming.ceil(.init(frame: span.frames, rate: span.rate), at: rate)

@@ -11,18 +11,6 @@ struct PassagePlayer: View {
     @State private var timeText = ""
     @FocusState private var editingTime: Bool
 
-    private struct ArtworkSelection: Equatable {
-        let takes: [AudioTake]
-        let mode: AudioVisualizationMode?
-        let allowsParallel: Bool
-        let updating: Bool
-    }
-
-    private var artworkSelection: ArtworkSelection {
-        ArtworkSelection(takes: model.previewArtworkTakes, mode: timelineDisplay.mode,
-                         allowsParallel: model.allowsParallelArtwork, updating: model.isPreviewActive)
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 5 : 9) {
             Text("Whole Show").font(.caption.weight(.semibold))
@@ -63,8 +51,8 @@ struct PassagePlayer: View {
             if let preview {
                 VStack(alignment: .leading, spacing: 5) {
                     ViewThatFits(in: .horizontal) {
-                        HStack { previewHeading(preview); Spacer(minLength: 8); displayButtons }
-                        VStack(alignment: .leading, spacing: 4) { previewHeading(preview); displayButtons }
+                        HStack { previewHeading(preview); Spacer(minLength: 8); displayPicker }
+                        VStack(alignment: .leading, spacing: 4) { previewHeading(preview); displayPicker }
                     }
                     previewScrubber(preview)
                 }
@@ -74,6 +62,9 @@ struct PassagePlayer: View {
             TransportLayout {
                 HStack(spacing: 8) { playbackControls }
                 HStack(spacing: 8) { previewControls }
+                if recording.receipt == nil {
+                    HStack(spacing: 8) { comparisonControls }
+                }
             }
             if let fallback = finishedFallback, !fallback.takesToLocate.isEmpty {
                 ViewThatFits(in: .horizontal) {
@@ -82,11 +73,6 @@ struct PassagePlayer: View {
                 }
             }
         }
-        .onAppear { prepareArtwork(artworkSelection) }
-        .onChange(of: artworkSelection) { _, selection in
-            prepareArtwork(selection)
-        }
-        .onDisappear { artwork.stop() }
         .focusable()
         .onKeyPress(.space) {
             guard !editingTime, !model.loading else { return .ignored }
@@ -122,26 +108,16 @@ struct PassagePlayer: View {
                                 zoomResetID: model.passage) { model.seekPreview(to: $0) }
     }
 
-    private func prepareArtwork(_ selection: ArtworkSelection) {
-        artwork.prepare(selection.takes, mode: selection.mode, allowsParallel: selection.allowsParallel,
-                        updating: selection.updating, worker: model.worker)
-    }
-
-    private var displayButtons: some View {
-        HStack(spacing: 3) {
+    private var displayPicker: some View {
+        Picker("Preview Display", selection: $timelineDisplay) {
             ForEach(TimelineDisplay.allCases, id: \.self) { display in
-                Button {
-                    timelineDisplay = display
-                } label: {
-                    Label(display.title, systemImage: display.symbol).labelStyle(.iconOnly)
-                }
-                .buttonStyle(.bordered)
-                .tint(timelineDisplay == display ? Color.accentColor : nil)
-                .accessibilityAddTraits(timelineDisplay == display ? .isSelected : [])
-                .help(display.title)
+                Text(display.title).tag(display)
             }
         }
+        .labelsHidden()
+        .pickerStyle(.segmented)
         .controlSize(.small)
+        .fixedSize()
     }
 
     @ViewBuilder private var playbackControls: some View {
@@ -211,7 +187,20 @@ struct PassagePlayer: View {
             .accessibilityLabel(title)
             .disabled(!active && !model.livePreview && !(model.comparison?.recipe ?? recording.recipe).isEnabled)
         }
-        actions
+        playbackOptions
+    }
+
+    @ViewBuilder private var comparisonControls: some View {
+        if model.comparison == nil {
+            Button("Compare Settings") { model.beginComparison() }
+                .disabled(!model.hasAlignedPair || model.isPreviewOutdated ||
+                          recording.attempt != nil || model.frozen.contains(recording.id))
+                .help("Compare the queued settings with an editable second take.")
+        } else {
+            Button("Use B Settings") { model.applyComparison() }
+                .disabled(!model.canApplyComparison)
+            Button("Cancel Comparison") { model.cancelComparison() }
+        }
     }
 
     private var finishedFallback: RepairModel.FinishedPlaybackFallback? {
@@ -258,7 +247,7 @@ struct PassagePlayer: View {
         .fixedSize()
     }
 
-    private var actions: some View {
+    private var playbackOptions: some View {
         Menu {
             Toggle("Match Levels", isOn: Binding(get: { model.matchLevels }, set: { enabled in
                 model.matchLevels = enabled
@@ -268,10 +257,6 @@ struct PassagePlayer: View {
                 ForEach([10, 30, 60, 120], id: \.self) { seconds in
                     Button("\(seconds) Seconds") { model.setLength(Double(seconds)) }
                 }
-            }
-            if recording.receipt == nil && model.comparison == nil {
-                Button("Compare Settings") { model.beginComparison() }
-                    .disabled(!model.hasAlignedPair || model.isPreviewOutdated || model.frozen.contains(recording.id))
             }
             if model.comparison != nil && model.hasCandidate && !model.player.canSwitch {
                 Button("Listen to A") { model.chooseSide(.original) }

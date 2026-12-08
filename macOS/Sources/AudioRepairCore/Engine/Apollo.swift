@@ -71,7 +71,8 @@ struct ApolloSchedule {
 }
 
 extension RequestWorker {
-    func restore(_ pcm: PCMSource, tools: MediaTool) throws -> (PCMSource, String) {
+    func restore(_ pcm: PCMSource, tools: MediaTool,
+                 reportProgress: (String, Double?) throws -> Void) throws -> (PCMSource, String) {
         guard pcm.format.rate == ApolloSchedule.rate else { throw WorkerError.protocolViolation }
         let schedule = try ApolloSchedule(frames: pcm.frames)
         let path = ProcessInfo.processInfo.environment[ApolloCoreML.environmentKey]
@@ -87,10 +88,7 @@ extension RequestWorker {
             let prediction = try autoreleasepool { try model.predict(samples, keeping: kept) }
             let completed = index + 1
             if completed == 1 || completed == schedule.count || completed.isMultiple(of: max(1, schedule.count / 100)) {
-                try emit(.progress) {
-                    $0.message = "Restoring audio"
-                    $0.fraction = Double(completed) / Double(schedule.count)
-                }
+                try reportProgress("Restoring audio", Double(completed) / Double(schedule.count))
             }
             return prediction
         }

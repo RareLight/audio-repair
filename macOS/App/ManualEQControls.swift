@@ -3,8 +3,8 @@ import SwiftUI
 
 struct ManualEQControls: View {
     @Binding var bands: [StageResults.Band]?
+    @Binding var expanded: Bool
     let preview: ([StageResults.Band]) -> Void
-    @State private var expanded = false
 
     private var values: [StageResults.Band] {
         Recipe.defaultManualEQ.enumerated().map { index, fallback in

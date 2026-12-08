@@ -912,7 +912,13 @@ class NativeWorkerTests(unittest.TestCase):
         self.assertEqual(repaired["frames"], audio_frames)
         self.assertTrue(repaired["stages"]["balanceReferenceUsed"])
         self.assertTrue(repaired["stages"]["noiseProfileUsed"])
-        self.assertTrue(any("sample clock" in e.get("message", "") for e in events))
+        progress = [e["fraction"] for e in events if e["event"] == "progress"]
+        self.assertEqual(progress, sorted(progress))
+        self.assertEqual((progress[0], progress[-1]), (0, 1))
+        decoding = [e["fraction"] for e in events if "sample clock" in e.get("message", "")]
+        self.assertGreaterEqual(len(decoding), 2)
+        self.assertLess(decoding[0], decoding[-1])
+        self.assertLess(decoding[-1], 1)
         expected = self.request("export", **self.stereo(clean), **settings)[-1]["receipt"]
 
         def audio_hash(path, stream):

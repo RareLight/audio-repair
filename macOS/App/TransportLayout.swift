@@ -1,30 +1,53 @@
 import SwiftUI
 
-// Two control groups share a row when they fit. Keeping the same subviews also keeps keyboard focus.
+// Wrap whole control groups while retaining each control's identity and keyboard focus.
 struct TransportLayout: Layout {
-    private let horizontalSpacing: CGFloat = 8
-    private let verticalSpacing: CGFloat = 8
+    private let spacing: CGFloat = 8
+
+    private struct Row {
+        var groups: [Int] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
-        guard sizes.count == 2 else { return .zero }
-        let combinedWidth = sizes[0].width + horizontalSpacing + sizes[1].width
-        let width = proposal.width ?? combinedWidth
-        let height = width >= combinedWidth ? max(sizes[0].height, sizes[1].height)
-            : sizes[0].height + verticalSpacing + sizes[1].height
-        return CGSize(width: width, height: height)
+        let rows = rows(for: sizes, width: proposal.width ?? .infinity)
+        let height = rows.reduce(0) { $0 + $1.height } + spacing * CGFloat(max(0, rows.count - 1))
+        return CGSize(width: proposal.width ?? (rows.first?.width ?? 0), height: height)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
-        guard sizes.count == 2 else { return }
-        if bounds.width >= sizes[0].width + horizontalSpacing + sizes[1].width {
-            subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading, proposal: .unspecified)
-            subviews[1].place(at: CGPoint(x: bounds.maxX, y: bounds.midY), anchor: .trailing, proposal: .unspecified)
-        } else {
-            subviews[0].place(at: bounds.origin, anchor: .topLeading, proposal: .unspecified)
-            subviews[1].place(at: CGPoint(x: bounds.minX, y: bounds.minY + sizes[0].height + verticalSpacing),
-                              anchor: .topLeading, proposal: .unspecified)
+        var y = bounds.minY
+        for row in rows(for: sizes, width: bounds.width) {
+            var x = bounds.minX
+            for (position, index) in row.groups.enumerated() {
+                let size = sizes[index]
+                subviews[index].place(at: CGPoint(x: x, y: y + row.height / 2),
+                                      anchor: .leading, proposal: ProposedViewSize(size))
+                x += size.width + spacing
+                if position == 0 && row.groups.count > 1 {
+                    x += max(0, bounds.width - row.width)
+                }
+            }
+            y += row.height + spacing
         }
+    }
+
+    private func rows(for sizes: [CGSize], width: CGFloat) -> [Row] {
+        var result: [Row] = []
+        var row = Row()
+        for (index, size) in sizes.enumerated() {
+            if !row.groups.isEmpty && row.width + spacing + size.width > width {
+                result.append(row)
+                row = Row()
+            }
+            row.width += row.groups.isEmpty ? size.width : spacing + size.width
+            row.height = max(row.height, size.height)
+            row.groups.append(index)
+        }
+        if !row.groups.isEmpty { result.append(row) }
+        return result
     }
 }

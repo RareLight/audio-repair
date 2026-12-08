@@ -3,10 +3,10 @@ import SwiftUI
 
 struct StemGainControls: View {
     @Binding var adjustment: StemBalanceAdjustment?
+    @Binding var expanded: Bool
     var preview: ((StemBalanceAdjustment?) -> Void)? = nil
     @Environment(\.isEnabled) private var isEnabled
     @State private var draft: StemBalanceAdjustment?
-    @State private var expanded = false
 
     private var shown: StemBalanceAdjustment { draft ?? adjustment ?? StemBalanceAdjustment() }
 

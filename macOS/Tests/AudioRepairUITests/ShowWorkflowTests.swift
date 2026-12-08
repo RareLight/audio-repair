@@ -1,4 +1,5 @@
 import AVFAudio
+import CoreGraphics
 import XCTest
 
 final class ShowWorkflowTests: XCTestCase {
@@ -17,7 +18,12 @@ final class ShowWorkflowTests: XCTestCase {
         app.checkBoxes["Restore"].click()
         app.checkBoxes["Balance"].click()
 
-        let warning = app.staticTexts["An audio stream starts at a different time than the video."]
+        let delivery = app.descendants(matching: .any)["recording-delivery"]
+        let warnings = delivery.staticTexts.matching(identifier: "An audio stream starts at a different time than the video.")
+        XCTAssertEqual(warnings.count, 1)
+        let warning = warnings.firstMatch
+        XCTAssertTrue(delivery.checkBoxes["repair-video-timestamps"].exists)
+        XCTAssertEqual(String(describing: deliveryDisclosure(in: app).value ?? ""), "0")
         let blocked = app.buttons["Process 0 Items"]
         let ready = app.buttons["Process 1 Item"]
         XCTAssertTrue(warning.exists)
@@ -39,12 +45,13 @@ final class ShowWorkflowTests: XCTestCase {
 
     @MainActor
     func testAudioTimestampGapCanBeRetriedFromTheQueue() throws {
+        continueAfterFailure = false
         let folder = try reviewFixtureFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
         let source = folder.appending(path: "Audio Gap.mkv")
         try makeTimedVideo(source, audioFilter: #"asetpts=PTS+0.2/TB*gte(T\,1)"#)
-
         let app = reviewFixtureApp(source: source, folder: folder)
+        app.launchEnvironment["AUDIO_REPAIR_TEST_SLOW_EXPORT_DECODE"] = "1"
         app.launch()
         defer { if app.state != .notRunning { app.terminate() } }
         let restore = app.checkBoxes["Restore"]
@@ -60,19 +67,43 @@ final class ShowWorkflowTests: XCTestCase {
         XCTAssertFalse(app.buttons["Process 0 Items"].isEnabled)
         let override = app.checkBoxes["repair-video-timestamps"]
         XCTAssertTrue(override.exists)
+        XCTAssertTrue(app.descendants(matching: .any)["recording-delivery"].checkBoxes["repair-video-timestamps"].exists)
+        XCTAssertEqual(String(describing: deliveryDisclosure(in: app).value ?? ""), "0")
         override.click()
         XCTAssertTrue(warning.exists)
         XCTAssertTrue(ready.isEnabled)
         ready.click()
+
+        let progress = app.progressIndicators["Queue progress"]
+        let step = app.staticTexts["queue-step"]
+        let decoding = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            (step.value as? String) == "Decoding audio and rebuilding its sample clock" && progress.exists
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [decoding], timeout: 5), .completed, app.debugDescription)
+        let initial = try XCTUnwrap(progress.value as? NSNumber).doubleValue
+        progress.hover()
+        let advanced = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            guard (step.value as? String) == "Decoding audio and rebuilding its sample clock",
+                  progress.exists, let value = progress.value as? NSNumber else { return false }
+            return value.doubleValue > initial && value.doubleValue < 1
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [advanced], timeout: 7), .completed)
+        let tooltip = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        tooltip.name = "Queue Progress Hover"
+        tooltip.lifetime = .keepAlways
+        add(tooltip)
         XCTAssertTrue(app.staticTexts["Audio timing metadata repaired."].waitForExistence(timeout: 20))
         XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appending(path: "Audio Gap.balance.mkv").path))
     }
 
-    private func makeTimedVideo(_ url: URL, audioFilter: String) throws {
-        let ffmpeg = try XCTUnwrap(["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
+    private func ffmpegPath() throws -> String {
+        try XCTUnwrap(["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
             .first { FileManager.default.isExecutableFile(atPath: $0) })
+    }
+
+    private func makeTimedVideo(_ url: URL, audioFilter: String) throws {
         let fixture = Process()
-        fixture.executableURL = URL(fileURLWithPath: ffmpeg)
+        fixture.executableURL = URL(fileURLWithPath: try ffmpegPath())
         fixture.arguments = [
             "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=32x32:r=25:d=3",
             "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=3",
@@ -101,7 +132,7 @@ final class ShowWorkflowTests: XCTestCase {
 
         let restore = app.checkBoxes["Restore"]
         XCTAssertTrue(restore.waitForExistence(timeout: 15))
-        if app.buttons["Show timeline slider"].exists { app.buttons["Show timeline slider"].click() }
+        if displayMode("Timeline", in: app).exists { displayMode("Timeline", in: app).click() }
         restore.click()
         let balance = app.checkBoxes["Balance"]
         XCTAssertTrue(balance.exists)
@@ -191,23 +222,24 @@ final class ShowWorkflowTests: XCTestCase {
         XCTAssertTrue(restore.waitForExistence(timeout: 15))
         restore.click()
         app.checkBoxes["Balance"].click()
-        XCTAssertFalse(app.buttons["Show waveform"].exists)
-        XCTAssertFalse(app.buttons["Show spectrogram"].exists)
+        XCTAssertFalse(displayMode("Waveform", in: app).exists)
+        XCTAssertFalse(displayMode("Spectrogram", in: app).exists)
+        XCTAssertFalse(app.buttons["Compare Settings"].isEnabled)
         app.buttons["Render Preview"].click()
         waitUntilEnabled(auditionControl("Preview", in: app))
 
-        app.buttons["Show timeline slider"].click()
+        displayMode("Timeline", in: app).click()
         let previewPosition = app.sliders["Preview Position"]
         XCTAssertTrue(previewPosition.waitForExistence(timeout: 5))
         previewPosition.adjust(toNormalizedSliderPosition: 0.95)
         waitUntilEnabled(auditionControl("Preview", in: app))
         XCTAssertTrue(previewPosition.exists)
         XCTAssertTrue(app.buttons["Render Preview"].exists)
-        app.buttons["Show waveform"].click()
+        displayMode("Waveform", in: app).click()
         let waveform = app.descendants(matching: .any)["Preview Position"].firstMatch
         XCTAssertTrue(waveform.waitForExistence(timeout: 5))
         waveform.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5)).click()
-        app.buttons["Show spectrogram"].click()
+        displayMode("Spectrogram", in: app).click()
         XCTAssertTrue(waveform.waitForExistence(timeout: 5))
         let original = auditionControl("Original", in: app)
         let preview = auditionControl("Preview", in: app)
@@ -218,13 +250,14 @@ final class ShowWorkflowTests: XCTestCase {
         XCTAssertTrue(readyPlot.waitForExistence(timeout: 15), "Original should finish after switching during rendering.")
         preview.click()
         XCTAssertTrue(readyPlot.waitForExistence(timeout: 15), "Preview should also finish and be available on return.")
-        app.buttons["Show timeline slider"].click()
+        displayMode("Timeline", in: app).click()
         XCTAssertTrue(previewPosition.waitForExistence(timeout: 5))
         waitUntilEnabled(auditionControl("Preview", in: app))
 
         func beginComparison() {
-            app.menuButtons["Playback Options"].click()
-            app.menuItems["Compare Settings"].click()
+            let compare = app.buttons["Compare Settings"]
+            waitUntilEnabled(compare)
+            compare.click()
             XCTAssertTrue(app.staticTexts["Editing B"].waitForExistence(timeout: 5))
         }
 
@@ -331,15 +364,15 @@ final class ShowWorkflowTests: XCTestCase {
         let preview = auditionControl("Preview", in: app)
         waitUntilEnabled(preview)
         preview.click()
-        app.buttons["Show timeline slider"].click()
+        displayMode("Timeline", in: app).click()
         expand(app.disclosureTriangles["Repair Details"])
         XCTAssertTrue(app.staticTexts["Auto EQ · Off"].exists)
 
         let plot = app.descendants(matching: .any)["preview-plot-ready"].firstMatch
         let play = app.buttons["Play"]
         let pause = app.buttons["Pause"]
-        for (index, mode) in ["Show waveform", "Show spectrogram", "Show timeline slider"].enumerated() {
-            app.buttons[mode].click()
+        for (index, mode) in ["Waveform", "Spectrogram", "Timeline"].enumerated() {
+            displayMode(mode, in: app).click()
             if index < 2 { XCTAssertTrue(plot.waitForExistence(timeout: 15)) }
             if index == 1 { play.click(); XCTAssertTrue(pause.waitForExistence(timeout: 5)) }
             autoEQ.click()
@@ -385,8 +418,10 @@ final class ShowWorkflowTests: XCTestCase {
         preview.click()
 
         let status = app.staticTexts["playback-status"]
+        let previewProgress = app.descendants(matching: .any)["Preview progress"]
+        let artworkProgress = app.progressIndicators["Visualization progress"]
         let plot = app.descendants(matching: .any)["preview-plot-ready"].firstMatch
-        app.buttons["Show spectrogram"].click()
+        displayMode("Spectrogram", in: app).click()
         waitForArtwork()
 
         let gain = app.sliders["manual-eq-gain-0"]
@@ -396,6 +431,8 @@ final class ShowWorkflowTests: XCTestCase {
         XCTAssertTrue(gain.isHittable)
         let sliderOrigin = gain.frame.origin
         let statusY = status.frame.midY
+        let footerAction = app.buttons["Process 1 Item"]
+        let footerActionOrigin = footerAction.frame.origin
 
         try FileManager.default.removeItem(at: holdArtwork)
         XCTAssertTrue(plot.waitForExistence(timeout: 15))
@@ -409,6 +446,13 @@ final class ShowWorkflowTests: XCTestCase {
             FileManager.default.fileExists(atPath: previewBlocked.path) && status.exists
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [blocked], timeout: 10), .completed)
+        XCTAssertTrue(previewProgress.isHittable, app.debugDescription)
+        XCTAssertGreaterThan(previewProgress.frame.width, 100)
+        XCTAssertFalse(artworkProgress.exists)
+        let screenshot = XCTAttachment(screenshot: app.windows.firstMatch.screenshot())
+        screenshot.name = "Preview Progress Footer"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
         XCTAssertTrue(app.buttons["Cancel Preview"].exists)
         XCTAssertEqual(status.frame.midY, statusY, accuracy: 1)
         checkSliderPosition()
@@ -420,6 +464,8 @@ final class ShowWorkflowTests: XCTestCase {
 
         try FileManager.default.removeItem(at: holdArtwork)
         XCTAssertTrue(plot.waitForExistence(timeout: 15))
+        XCTAssertFalse(previewProgress.exists)
+        XCTAssertFalse(artworkProgress.exists)
         checkSliderPosition()
 
         func waitForArtwork() {
@@ -430,11 +476,16 @@ final class ShowWorkflowTests: XCTestCase {
             XCTAssertEqual(XCTWaiter.wait(for: [drawing], timeout: 15), .completed,
                            "Artwork reached gate: \(FileManager.default.fileExists(atPath: artworkBlocked.path)). "
                                + app.debugDescription)
+            XCTAssertTrue(artworkProgress.isHittable)
+            XCTAssertGreaterThan(artworkProgress.frame.width, 100)
+            XCTAssertFalse(previewProgress.exists)
         }
 
         func checkSliderPosition() {
             XCTAssertEqual(gain.frame.minX, sliderOrigin.x, accuracy: 1)
             XCTAssertEqual(gain.frame.minY, sliderOrigin.y, accuracy: 1)
+            XCTAssertEqual(footerAction.frame.minX, footerActionOrigin.x, accuracy: 1)
+            XCTAssertEqual(footerAction.frame.minY, footerActionOrigin.y, accuracy: 1)
         }
     }
 
@@ -480,12 +531,12 @@ final class ShowWorkflowTests: XCTestCase {
         let preview = auditionControl("Preview", in: app)
         waitUntilEnabled(preview)
         preview.click()
-        app.buttons["Show timeline slider"].click()
+        displayMode("Timeline", in: app).click()
 
         expand(app.disclosureTriangles["Repair Details"])
         XCTAssertTrue(app.staticTexts["Manual EQ · Applied"].waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(app.staticTexts["Noise Reduction · 6 dB maximum"].exists)
-        let delivery = app.disclosureTriangles.matching(NSPredicate(format: "label BEGINSWITH %@", "Delivery")).firstMatch
+        let delivery = deliveryDisclosure(in: app)
         let stems = app.disclosureTriangles.matching(NSPredicate(format: "label BEGINSWITH %@", "Stem Balance")).firstMatch
         XCTAssertEqual(delivery.frame.minX, manual.frame.minX, accuracy: 2)
         XCTAssertEqual(stems.frame.minX, manual.frame.minX, accuracy: 2)
@@ -493,8 +544,8 @@ final class ShowWorkflowTests: XCTestCase {
         expand(stems)
         XCTAssertTrue(app.sliders["stem-gain-vocals"].exists)
 
-        for display in ["Show waveform", "Show spectrogram"] {
-            app.buttons[display].click()
+        for display in ["Waveform", "Spectrogram"] {
+            displayMode(display, in: app).click()
             let plot = app.descendants(matching: .any)["preview-plot-ready"].firstMatch
             XCTAssertTrue(plot.waitForExistence(timeout: 15))
             let origin = plot.frame.minY
@@ -537,6 +588,100 @@ final class ShowWorkflowTests: XCTestCase {
         XCTAssertLessThan(wholeShow.frame.minY, initialY - 20, "The wheel over the batch bar should scroll the recording.")
         outsidePlot.scroll(byDeltaX: 0, deltaY: 500)
         XCTAssertEqual(wholeShow.frame.minY, initialY, accuracy: 8)
+    }
+
+    @MainActor
+    func testRepairInspectorKeepsDisclosuresAndLivePreviewWhenResizing() throws {
+        continueAfterFailure = false
+        let folder = try reviewFixtureFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = folder.appending(path: "Inspector Preview.wav")
+        try makeSource(source)
+        let app = reviewFixtureApp(source: source, folder: folder)
+        app.launch()
+        defer { app.terminate() }
+
+        let restore = app.checkBoxes["Restore"]
+        XCTAssertTrue(restore.waitForExistence(timeout: 15))
+        let window = app.windows.firstMatch
+        let wideWidth: CGFloat = 1280
+        let screen = CGDisplayBounds(CGMainDisplayID())
+        try XCTSkipIf(screen.maxX - window.frame.minX < wideWidth && window.frame.width < wideWidth,
+                      "The window needs enough desktop width to exercise the three-column layout.")
+
+        func resize(toWidth width: CGFloat, height: CGFloat? = nil) {
+            let frame = window.frame
+            let delta = CGVector(dx: width - frame.width, dy: (height ?? frame.height) - frame.height)
+            let corner = window.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 1))
+                .withOffset(CGVector(dx: -3, dy: -3))
+            corner.click(forDuration: 0.1, thenDragTo: corner.withOffset(delta))
+        }
+
+        let initialFrame = window.frame
+        defer {
+            if abs(window.frame.width - initialFrame.width) > 10 || abs(window.frame.height - initialFrame.height) > 10 {
+                resize(toWidth: initialFrame.width, height: initialFrame.height)
+            }
+        }
+        if initialFrame.width < wideWidth { resize(toWidth: wideWidth) }
+        let toggle = app.buttons["Repair Inspector"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        let detail = app.scrollViews["recording-detail-scroll"]
+        let inspector = app.scrollViews["repair-inspector-scroll"]
+        XCTAssertTrue(detail.disclosureTriangles["Manual EQ"].exists)
+
+        restore.click()
+        app.checkBoxes["Balance"].click()
+        app.buttons["Render Preview"].click()
+        let preview = auditionControl("Preview", in: app)
+        waitUntilEnabled(preview)
+        preview.click()
+        displayMode("Timeline", in: app).click()
+        toggle.click()
+
+        XCTAssertTrue(inspector.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(detail.checkBoxes["Balance"].exists)
+        XCTAssertFalse(detail.disclosureTriangles["Manual EQ"].exists)
+        let manual = inspector.disclosureTriangles["Manual EQ"]
+        XCTAssertTrue(manual.exists)
+        expand(manual)
+        let gain = inspector.sliders["manual-eq-gain-0"]
+        XCTAssertTrue(gain.exists)
+        let initialGain = String(describing: try XCTUnwrap(gain.value))
+        gain.adjust(toNormalizedSliderPosition: 0.75)
+
+        let stages = detail.disclosureTriangles["Repair Details"]
+        expand(stages)
+        let result = detail.staticTexts["Manual EQ · Applied"]
+        XCTAssertTrue(result.waitForExistence(timeout: 15))
+        let gainValue = String(describing: try XCTUnwrap(gain.value))
+        XCTAssertNotEqual(gainValue, initialGain)
+
+        let strength = inspector.disclosureTriangles["Repair Strength"]
+        let stems = inspector.disclosureTriangles.matching(NSPredicate(format: "label BEGINSWITH %@", "Stem Balance")).firstMatch
+        expand(strength)
+        expand(stems)
+        if window.frame.height > 460 { resize(toWidth: wideWidth, height: 455) }
+        let wholeShow = detail.staticTexts["Whole Show"]
+        let showY = wholeShow.frame.minY
+        let manualY = manual.frame.minY
+        let inspectorMargin = inspector.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.7))
+        inspectorMargin.scroll(byDeltaX: 0, deltaY: -400)
+        XCTAssertLessThan(manual.frame.minY, manualY - 10)
+        XCTAssertEqual(wholeShow.frame.minY, showY, accuracy: 1)
+
+        resize(toWidth: 990)
+        XCTAssertTrue(inspector.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(toggle.exists)
+        let inlineGain = detail.sliders["manual-eq-gain-0"]
+        XCTAssertTrue(inlineGain.exists)
+        XCTAssertEqual(String(describing: try XCTUnwrap(inlineGain.value)), gainValue)
+        resize(toWidth: wideWidth)
+        XCTAssertTrue(inspector.waitForExistence(timeout: 5))
+        XCTAssertEqual(String(describing: try XCTUnwrap(gain.value)), gainValue)
+        toggle.click()
+        XCTAssertTrue(inspector.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(String(describing: try XCTUnwrap(inlineGain.value)), gainValue)
     }
 
     @MainActor
@@ -722,6 +867,16 @@ final class ShowWorkflowTests: XCTestCase {
     }
 
     @MainActor
+    private func displayMode(_ title: String, in app: XCUIApplication) -> XCUIElement {
+        auditionControl(title, in: app)
+    }
+
+    @MainActor
+    private func deliveryDisclosure(in app: XCUIApplication) -> XCUIElement {
+        app.disclosureTriangles.matching(NSPredicate(format: "label BEGINSWITH %@", "Delivery")).firstMatch
+    }
+
+    @MainActor
     private func auditionControl(_ title: String, in app: XCUIApplication, alternative: String? = nil) -> XCUIElement {
         let titles = [title, alternative].compactMap { $0 }
         return app.descendants(matching: .any).matching(NSPredicate(
@@ -737,6 +892,7 @@ final class ShowWorkflowTests: XCTestCase {
             .withOffset(CGVector(dx: 26, dy: 0)).click()
     }
 
+    @MainActor
     private func waitUntilEnabled(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
         let enabled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in element.exists && element.isEnabled },
                                                 object: nil)

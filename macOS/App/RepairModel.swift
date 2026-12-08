@@ -411,6 +411,12 @@ final class RepairModel {
         draftRecipe = nil
     }
 
+    func cancelSliderDraft(for recording: UUID) {
+        guard selected?.id == recording, draftRecipe != nil else { return }
+        clearSliderDraft()
+        refreshPreview()
+    }
+
     func setLength(_ length: Double) {
         guard let id = queue.selected else { return }
         let playing = playbackRequested
@@ -548,9 +554,9 @@ final class RepairModel {
                 batchTask = nil
                 tryPendingPreview()
             }
-            for item in snapshot where !stopping {
+            for (jobIndex, item) in snapshot.enumerated() where !stopping {
                 active = item.id
-                exportFraction = nil
+                exportFraction = Double(jobIndex) / Double(snapshot.count)
                 exportMessage = "Preparing export"
                 if let runningPreview, conflicts(item, runningPreview.recording) {
                     deferRunningPreview()
@@ -575,7 +581,10 @@ final class RepairModel {
                                 guard let self, self.active == item.id, !self.stopping,
                                       self.queue.recordings.first(where: { $0.id == item.id })?.attempt == attempt else { return }
                                 self.exportMessage = event.message
-                                self.exportFraction = event.fraction
+                                if let fraction = event.fraction, (0...1).contains(fraction) {
+                                    let progress = (Double(jobIndex) + fraction) / Double(snapshot.count)
+                                    self.exportFraction = max(self.exportFraction ?? 0, progress)
+                                }
                             }
                         }
                     }

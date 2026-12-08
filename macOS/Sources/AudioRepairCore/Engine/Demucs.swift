@@ -23,7 +23,7 @@ enum DemucsAssets {
 extension RequestWorker {
     func adjustStem(from source: PCMSource, in base: PCMSource, adjustment: StemBalanceAdjustment,
                     tools: MediaTool, checkpoints: PreviewCache? = nil, modelIdentity: String = "",
-                    checkpoint: () throws -> Void = {}) throws -> PCMSource {
+                    reportProgress: (String, Double?) throws -> Void, checkpoint: () throws -> Void = {}) throws -> PCMSource {
         guard base.format == source.format, base.frames == source.frames else { throw WorkerError.protocolViolation }
         let active = adjustment.activeStems
         guard !active.isEmpty, active.allSatisfy({ StemBalanceAdjustment.gainRange.contains(adjustment[$0]) }) else {
@@ -66,7 +66,7 @@ extension RequestWorker {
             if let cached, cached.count == expectedFiles {
                 files = cached
             } else {
-                if checkpoints != nil { try progress("Separating stems") }
+                if checkpoints != nil { try reportProgress("Separating stems", nil) }
                 var inputs: [URL] = []
                 for index in first..<end {
                     let path = batch.appending(path: "window-\(index).wav")
@@ -121,10 +121,8 @@ extension RequestWorker {
                     try delta.append(samples[..<split])
                     tail = Array(samples[split...])
                 }
-                try emit(.progress) {
-                    $0.message = checkpoints == nil ? adjustment.progressLabel : "Mixing stems"
-                    $0.fraction = Double(index + 1) / Double(schedule.count)
-                }
+                try reportProgress(checkpoints == nil ? adjustment.progressLabel : "Mixing stems",
+                                   Double(index + 1) / Double(schedule.count))
             }
         }
         let modelDelta = try delta.finish(expecting: modelInput.frames)
@@ -134,7 +132,7 @@ extension RequestWorker {
         guard (aligned.frames - source.frames).magnitude <= endTolerance else {
             throw WorkerError.failed("Demucs resampling changed the source frame grid.")
         }
-        try progress("Applying stem balance")
+        try reportProgress("Applying stem balance", nil)
         let writer = try PCMWriter(tools.directory.appending(path: "stem-balanced.pcm"), format: source.format)
         try base.forBlocks(in: 0..<base.frames) { range, block in
             var mix = block
